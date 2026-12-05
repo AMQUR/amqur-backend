@@ -29,6 +29,41 @@ describe('tryAcquireSftpIngestLock', () => {
     await expect(tryAcquireSftpIngestLock(() => null)).resolves.toBeNull();
   });
 
+  it('waits for Redis readiness and namespaces the mutex by feed', async () => {
+    let ready = false;
+    const redis = {
+      connect: jest.fn(async () => {
+        ready = true;
+      }),
+      set: jest.fn(async () => {
+        expect(ready).toBe(true);
+        return 'OK';
+      }),
+      eval: jest.fn(async () => 1),
+      disconnect: jest.fn(),
+    };
+
+    const release = await tryAcquireSftpIngestLock(
+      () => redis,
+      'jeep_north/new',
+    );
+    const key = `${SFTP_INGEST_LOCK_KEY}:jeep_north/new`;
+    expect(redis.set).toHaveBeenCalledWith(
+      key,
+      expect.any(String),
+      'PX',
+      SFTP_INGEST_LOCK_TTL_MS,
+      'NX',
+    );
+    await release!();
+    expect(redis.eval).toHaveBeenCalledWith(
+      expect.any(String),
+      1,
+      key,
+      expect.any(String),
+    );
+  });
+
   it('acquires with SET NX and releases only the held token', async () => {
     const store = new Map<string, string>();
     const redis = {

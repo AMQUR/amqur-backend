@@ -146,6 +146,11 @@ export const envValidationSchema = Joi.object({
   AMQUR_VAUTO_SFTP_PASSWORD: Joi.string().optional().allow(''),
   AMQUR_VAUTO_SFTP_HOST_FINGERPRINT: Joi.string().optional().allow(''),
   AMQUR_VAUTO_SFTP_MAX_BYTES: Joi.number().integer().min(1024).optional(),
+  AMQUR_VAUTO_SFTP_POLL_MS: Joi.number()
+    .integer()
+    .min(60_000)
+    .max(86_400_000)
+    .default(1_800_000),
   /** Customer-facing advertised price from SFTP feeds — off until dealership approval. */
   AMQUR_VAUTO_PUBLISH_PRICES: Joi.string()
     .valid('true', 'false')

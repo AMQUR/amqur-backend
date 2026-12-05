@@ -7,14 +7,14 @@ type RedisLike = {
     keys: number,
     ...args: Array<string | number>
   ) => Promise<unknown>;
-  quit?: () => Promise<void>;
+  connect?: () => Promise<void>;
   disconnect?: () => void;
 };
 
 const RELEASE = `if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end`;
 
 export const SFTP_INGEST_LOCK_KEY = 'amqur:inventory:vauto-sftp-ingest';
-/** Cover a full ten-source pass with headroom; TTL auto-expires on crash. */
+/** Cover one feed transfer and commit with headroom; TTL auto-expires on crash. */
 export const SFTP_INGEST_LOCK_TTL_MS = 15 * 60 * 1000;
 
 function remoteLockRequired(): boolean {
@@ -34,31 +34,37 @@ function remoteLockRequired(): boolean {
  */
 export async function tryAcquireSftpIngestLock(
   redisFactory: () => RedisLike | null = defaultRedis,
+  sourceKey?: string,
 ): Promise<(() => Promise<void>) | null> {
   const redis = redisFactory();
   if (!redis) {
     if (remoteLockRequired()) return null;
     return async () => undefined;
   }
+  const key = sourceKey
+    ? `${SFTP_INGEST_LOCK_KEY}:${sourceKey}`
+    : SFTP_INGEST_LOCK_KEY;
   const token = randomBytes(16).toString('hex');
-  const ok = await redis.set(
-    SFTP_INGEST_LOCK_KEY,
-    token,
-    'PX',
-    SFTP_INGEST_LOCK_TTL_MS,
-    'NX',
-  );
-  if (ok !== 'OK') {
-    try {
+  try {
+    await redis.connect?.();
+    const acquired = await redis.set(
+      key,
+      token,
+      'PX',
+      SFTP_INGEST_LOCK_TTL_MS,
+      'NX',
+    );
+    if (acquired !== 'OK') {
       redis.disconnect?.();
-    } catch {
-      /* ignore */
+      return null;
     }
-    return null;
+  } catch (error) {
+    redis.disconnect?.();
+    throw error;
   }
   return async () => {
     try {
-      await redis.eval(RELEASE, 1, SFTP_INGEST_LOCK_KEY, token);
+      await redis.eval(RELEASE, 1, key, token);
     } finally {
       try {
         redis.disconnect?.();
@@ -82,7 +88,8 @@ function defaultRedis(): RedisLike | null {
       commandTimeout: 2_000,
       maxRetriesPerRequest: 1,
       enableOfflineQueue: false,
-      lazyConnect: false,
+      lazyConnect: true,
+      retryStrategy: () => null,
     });
   } catch {
     return null;
