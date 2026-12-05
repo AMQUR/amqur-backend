@@ -140,6 +140,15 @@ export const envValidationSchema = Joi.object({
     .valid('true', 'false')
     .optional()
     .default('false'),
+  AMQUR_VAUTO_SFTP_SOURCE_KEYS: Joi.string().trim().optional(),
+  AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES: Joi.number()
+    .integer()
+    .min(1)
+    .max(525_600)
+    .optional(),
+  AMQUR_VAUTO_PUBLISH_AVAILABILITY: Joi.string()
+    .valid('true', 'false')
+    .default('false'),
   AMQUR_VAUTO_SFTP_HOST: Joi.string().hostname().optional().allow(''),
   AMQUR_VAUTO_SFTP_PORT: Joi.number().integer().min(1).max(65535).optional(),
   AMQUR_VAUTO_SFTP_USER: Joi.string().optional().allow(''),
@@ -163,7 +172,10 @@ export const envValidationSchema = Joi.object({
     .default('false'),
 
   /** Optional HTTPS webhook for ops alerts (SFTP/freshness/lead). Empty = skip. */
-  OPS_ALERT_WEBHOOK_URL: Joi.string().uri().optional().allow(''),
+  OPS_ALERT_WEBHOOK_URL: Joi.string()
+    .uri({ scheme: ['https'] })
+    .optional()
+    .allow(''),
 
   GOOGLE_CLIENT_EMAIL: Joi.string().optional().allow(''),
   GOOGLE_PRIVATE_KEY: Joi.string().optional().allow(''),

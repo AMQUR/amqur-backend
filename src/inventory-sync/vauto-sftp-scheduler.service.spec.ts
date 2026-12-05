@@ -76,6 +76,15 @@ describe('VAutoSftpSchedulerService', () => {
       [{ onlyKeys: ['chevy/new'] }],
       [{ onlyKeys: ['chevy/new'] }],
     ]);
+    expect(notify).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 'inventory.sftp.retry_exhausted',
+        context: {
+          feedSourceKey: 'chevy/new',
+          errorClass: 'transient_failure',
+        },
+      }),
+    );
     expect(timer.mock.calls.map(([ms]) => ms)).toEqual([
       5_000,
       10_000,

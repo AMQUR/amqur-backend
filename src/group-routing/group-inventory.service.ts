@@ -1,3 +1,7 @@
+import {
+  customerInventoryFreshness,
+  VAUTO_SFTP_SOURCE,
+} from '../integrations/vauto/customer-inventory-policy';
 import { Injectable, Logger } from '@nestjs/common';
 import {
   InventoryCriteria,
@@ -95,11 +99,12 @@ export class GroupInventoryService {
     const vins = (by.vins ?? []).map((v) => v.toUpperCase()).slice(0, 60);
     if (!vins.length && !by.stock) return [];
     this.trace(grant, 'owner-lookup', grant.members.length);
-    return this.prisma.vehicle.findMany({
+    const records = await this.prisma.vehicle.findMany({
       where: {
         AND: [
           groupVehicleScope(grant.members),
           InventoryEngine.liveOnly(),
+          customerInventoryFreshness(),
           vins.length
             ? { vin: { in: vins } }
             : { stock: { equals: by.stock, mode: 'insensitive' } },
@@ -115,8 +120,17 @@ export class GroupInventoryService {
         trim: true,
         color: true,
         price: true,
+        source: true,
       },
       take: 120,
     });
+    return records.map(({ source, ...vehicle }) => ({
+      ...vehicle,
+      price:
+        source?.startsWith(VAUTO_SFTP_SOURCE) &&
+        process.env.AMQUR_VAUTO_PUBLISH_PRICES !== 'true'
+          ? null
+          : vehicle.price,
+    }));
   }
 }

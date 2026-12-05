@@ -1,3 +1,4 @@
+import { isProductionTier } from '../../config/deployment-tier';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -23,6 +24,7 @@ import {
   DIAL_DIFFERENCE_FEED_SOURCES,
   type DialDifferenceFeedSource,
   feedSourceByKey,
+  selectDialDifferenceSources,
 } from './dial-difference-feed-map';
 import { FixtureSftpTransport } from './sftp/fixture-sftp-transport';
 import { SftpGoClient } from './sftp/sftpgo-client';
@@ -165,11 +167,20 @@ export class VAutoSftpIngestionService {
     onlyKeys?: string[];
     dryRun?: boolean;
   }): Promise<SftpIngestResult[]> {
-    const sources = DIAL_DIFFERENCE_FEED_SOURCES.filter(
-      (source) =>
-        !opts?.onlyKeys?.length || opts.onlyKeys.includes(source.feedSourceKey),
+    const enabled =
+      this.isEnabled() || Boolean(opts?.fixtureRoot || opts?.dryRun);
+    const explicitKeys = this.config.get<string>(
+      'AMQUR_VAUTO_SFTP_SOURCE_KEYS',
     );
-    if (!this.isEnabled() && !opts?.fixtureRoot && !opts?.dryRun) {
+    const production =
+      process.env.RAILWAY_ENVIRONMENT_NAME === 'production' ||
+      isProductionTier();
+    const sources = selectDialDifferenceSources(
+      explicitKeys,
+      opts?.onlyKeys,
+      enabled && production,
+    );
+    if (!enabled) {
       return sources.map((source) => ({
         feedSourceKey: source.feedSourceKey,
         status: 'SKIPPED_DISABLED',

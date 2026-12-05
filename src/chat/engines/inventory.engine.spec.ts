@@ -20,6 +20,7 @@ describe('InventoryEngine.searchVehicles', () => {
   it('omits all vAuto SFTP rows without a configured source age', async () => {
     const env = { ...process.env };
     delete env.AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES;
+    delete env.AMQUR_VAUTO_PUBLISH_AVAILABILITY;
     jest.replaceProperty(process, 'env', env);
     try {
       await engine.searchVehicles({ tenantId: 't1', includeInTransit: false });
@@ -39,6 +40,25 @@ describe('InventoryEngine.searchVehicles', () => {
     }
   });
 
+  it('never treats the freshness threshold as permission to publish vAuto availability', async () => {
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES: '60',
+      AMQUR_VAUTO_PUBLISH_AVAILABILITY: 'false',
+    });
+    try {
+      await engine.searchVehicles({ tenantId: 't1' });
+      expect(lastWhere().AND).toContainEqual({
+        OR: [
+          { source: null },
+          { NOT: { source: { startsWith: 'vauto_sftp:' } } },
+        ],
+      });
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
   it('requires verified status and a recent source timestamp for vAuto search and exact lookups', async () => {
     const findFirst = jest.fn().mockResolvedValue(null);
     const exactEngine = new InventoryEngine({
@@ -49,6 +69,7 @@ describe('InventoryEngine.searchVehicles', () => {
     jest.replaceProperty(process, 'env', {
       ...process.env,
       AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES: '60',
+      AMQUR_VAUTO_PUBLISH_AVAILABILITY: 'true',
     });
     try {
       const vautoClause = {
@@ -278,6 +299,7 @@ describe('InventoryEngine.browseForStaff', () => {
     jest.replaceProperty(process, 'env', {
       ...process.env,
       AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES: '60',
+      AMQUR_VAUTO_PUBLISH_AVAILABILITY: 'true',
       AMQUR_VAUTO_PUBLISH_PRICES: 'false',
       AMQUR_VAUTO_PUBLISH_PHOTOS: 'false',
     });

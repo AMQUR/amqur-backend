@@ -66,16 +66,30 @@ export class VAutoSftpSchedulerService {
           `vAuto source=${result.feedSourceKey} status=${result.status} run=${result.runId ?? '-'}`,
         );
       }
-      onlyKeys = results
-        .filter(
-          (result) =>
-            result.status === 'FAILED' &&
-            'retryable' in result &&
-            result.retryable === true,
-        )
-        .map((result) => result.feedSourceKey);
+      const retryableFailures = results.filter(
+        (result) => result.status === 'FAILED' && result.retryable === true,
+      );
+      onlyKeys = retryableFailures.map((result) => result.feedSourceKey);
       const retryDelayMs = RETRY_DELAYS_MS[attempt];
-      if (!onlyKeys.length || retryDelayMs === undefined) return;
+      if (!onlyKeys.length) return;
+      if (retryDelayMs === undefined) {
+        if (signal.aborted) return;
+        await Promise.all(
+          retryableFailures.map((result) =>
+            this.opsAlerts.notify({
+              code: 'inventory.sftp.retry_exhausted',
+              severity: 'critical',
+              summary:
+                'The vAuto worker exhausted retries while checking a feed.',
+              context: {
+                feedSourceKey: result.feedSourceKey,
+                errorClass: result.detail ?? 'transient_failure',
+              },
+            }),
+          ),
+        );
+        return;
+      }
       await this.delay(retryDelayMs, signal);
     }
   }

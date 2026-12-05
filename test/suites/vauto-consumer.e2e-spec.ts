@@ -1,5 +1,7 @@
 import request from 'supertest';
 import { VehicleStatus } from '@prisma/client';
+import { GroupInventoryService } from '../../src/group-routing/group-inventory.service';
+import type { GroupGrant } from '../../src/group-routing/group-routing.types';
 import { InventoryEngine } from '../../src/chat/engines/inventory.engine';
 import {
   createE2eApp,
@@ -37,6 +39,7 @@ describe('vAuto catalog HTTP and customer inventory reads (Postgres)', () => {
     jest.replaceProperty(process, 'env', {
       ...process.env,
       AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES: '60',
+      AMQUR_VAUTO_PUBLISH_AVAILABILITY: 'true',
       AMQUR_VAUTO_PUBLISH_PRICES: 'false',
       AMQUR_VAUTO_PUBLISH_PHOTOS: 'false',
     });
@@ -156,6 +159,30 @@ describe('vAuto catalog HTTP and customer inventory reads (Postgres)', () => {
       .query({ tenantId: beta.tenant.id })
       .expect(403);
     await http.get(route).query(filters).expect(401);
+  });
+
+  it('uses the same provider gate for backend group ownership and hides its price', async () => {
+    const resolver = ctx.app.get(GroupInventoryService);
+    const grant = {
+      groupSlug: 'vauto-test',
+      members: [
+        {
+          tenantId: alpha.tenant.id,
+          locationIds: [alpha.location.id],
+          allLocationsListed: false,
+        },
+      ],
+    } as unknown as GroupGrant;
+    const vins = Object.values(STOCK);
+    expect(await resolver.owners(grant, { vins })).toEqual([
+      expect.objectContaining({ vin: STOCK.available, price: null }),
+    ]);
+    process.env.AMQUR_VAUTO_PUBLISH_AVAILABILITY = 'false';
+    try {
+      expect(await resolver.owners(grant, { vins })).toEqual([]);
+    } finally {
+      process.env.AMQUR_VAUTO_PUBLISH_AVAILABILITY = 'true';
+    }
   });
 
   it('shows only fresh, explicitly available vAuto units to the customer inventory engine', async () => {

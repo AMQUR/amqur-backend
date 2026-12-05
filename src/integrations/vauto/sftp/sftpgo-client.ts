@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { createConnection, type Socket } from 'node:net';
 import SftpClient from 'ssh2-sftp-client';
 import { assertAllowedRemotePath } from '../dial-difference-feed-map';
 import { hostKeyMatches, sshHostFingerprintSha256 } from './host-key';
@@ -16,6 +17,7 @@ export type SftpGoClientConfig = {
   /** Required — connection refuses if the server key does not match. */
   hostFingerprintSha256: string;
   readyTimeoutMs?: number;
+  operationTimeoutMs?: number;
 };
 
 /**
@@ -24,6 +26,7 @@ export type SftpGoClientConfig = {
  */
 export class SftpGoClient implements InventorySftpTransport {
   private client: SftpClient | null = null;
+  private socket: Socket | null = null;
 
   constructor(private readonly cfg: SftpGoClientConfig) {
     if (!cfg.hostFingerprintSha256?.trim()) {
@@ -34,33 +37,45 @@ export class SftpGoClient implements InventorySftpTransport {
   private async ensureConnected(): Promise<SftpClient> {
     if (this.client) return this.client;
     const client = new SftpClient();
-    await client.connect({
+    const socket = createConnection({
       host: this.cfg.host,
       port: this.cfg.port,
-      username: this.cfg.username,
-      password: this.cfg.password,
-      readyTimeout: this.cfg.readyTimeoutMs ?? 20_000,
-      // Fail closed on host-key mismatch — never accept a changed key silently.
-      hostVerifier: (key: Buffer) => {
-        const ok = hostKeyMatches(key, this.cfg.hostFingerprintSha256);
-        if (!ok) {
-          // Log fingerprint only (not the password).
-
-          console.warn(
-            `sftp_host_key_mismatch actual=${sshHostFingerprintSha256(key)}`,
-          );
-        }
-        return ok;
-      },
     });
+    try {
+      await client.connect({
+        sock: socket,
+        algorithms: { serverHostKey: ['ssh-ed25519'] },
+        host: this.cfg.host,
+        port: this.cfg.port,
+        username: this.cfg.username,
+        password: this.cfg.password,
+        readyTimeout: this.cfg.readyTimeoutMs ?? 20_000,
+        // Fail closed on host-key mismatch — never accept a changed key silently.
+        hostVerifier: (key: Buffer) => {
+          const ok = hostKeyMatches(key, this.cfg.hostFingerprintSha256);
+          if (!ok) {
+            // Log fingerprint only (not the password).
+
+            console.warn(
+              `sftp_host_key_mismatch actual=${sshHostFingerprintSha256(key)}`,
+            );
+          }
+          return ok;
+        },
+      });
+    } catch (error) {
+      socket.destroy();
+      throw error;
+    }
     this.client = client;
+    this.socket = socket;
     return client;
   }
 
   async list(remoteDir: string): Promise<SftpListedFile[]> {
     const dir = assertAllowedRemotePath(remoteDir);
     const client = await this.ensureConnected();
-    const entries = await client.list(dir);
+    const entries = await this.listDirectory(client, dir);
     return (
       entries
         // Regular files only — never follow remote symlinks (escape risk).
@@ -93,7 +108,7 @@ export class SftpGoClient implements InventorySftpTransport {
     const parent = safe.slice(0, safe.lastIndexOf('/')) || '/';
     const name = safe.slice(safe.lastIndexOf('/') + 1);
     const stat = async () =>
-      (await client.list(parent)).find(
+      (await this.listDirectory(client, parent)).find(
         (entry) => entry.name === name && entry.type === '-',
       );
     const before = await stat();
@@ -108,10 +123,10 @@ export class SftpGoClient implements InventorySftpTransport {
     const chunks: Buffer[] = [];
     let bytes = 0;
     const stream = client.createReadStream(safe);
-    const timer = setTimeout(
-      () => stream.destroy(new Error('sftp_download_timeout')),
-      30_000,
-    );
+    const timer = setTimeout(() => {
+      stream.destroy(new Error('sftp_download_timeout'));
+      this.socket?.destroy();
+    }, 30_000);
     try {
       for await (const chunk of stream) {
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -137,11 +152,35 @@ export class SftpGoClient implements InventorySftpTransport {
     };
   }
 
+  private listDirectory(client: SftpClient, path: string) {
+    return this.bounded(client.list(path), 'sftp_list_timeout');
+  }
+
+  private async bounded<T>(operation: Promise<T>, code: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const socket = this.socket;
+    try {
+      return await Promise.race([
+        operation,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(code));
+            socket?.destroy();
+          }, this.cfg.operationTimeoutMs ?? 10_000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async dispose(): Promise<void> {
     if (!this.client) return;
     try {
-      await this.client.end();
+      await this.bounded(this.client.end(), 'sftp_close_timeout');
     } finally {
+      this.socket?.destroy();
+      this.socket = null;
       this.client = null;
     }
   }

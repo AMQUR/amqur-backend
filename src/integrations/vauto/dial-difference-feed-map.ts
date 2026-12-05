@@ -141,3 +141,23 @@ export function assertAllowedRemotePath(remotePath: string): string {
   if (!allowed) throw new Error('sftp_path_not_in_allowlist');
   return normalized;
 }
+
+export function selectDialDifferenceSources(
+  configured: string | undefined,
+  requested: readonly string[] | undefined,
+  requireScope: boolean,
+): DialDifferenceFeedSource[] {
+  const scope = configured?.split(',').map((key) => key.trim());
+  if (!scope && requireScope) throw new Error('vauto_source_scope_required');
+  if (scope?.some((key) => !feedSourceByKey(key))) {
+    throw new Error('vauto_source_scope_invalid');
+  }
+  if (requested?.some((key) => !feedSourceByKey(key))) {
+    throw new Error('vauto_requested_source_invalid');
+  }
+  return DIAL_DIFFERENCE_FEED_SOURCES.filter(
+    ({ feedSourceKey }) =>
+      (!scope || scope.includes(feedSourceKey)) &&
+      (!requested || requested.includes(feedSourceKey)),
+  );
+}
