@@ -90,25 +90,48 @@ export class SftpGoClient implements InventorySftpTransport {
   ): Promise<SftpDownloadedFile> {
     const safe = assertAllowedRemotePath(remotePath);
     const client = await this.ensureConnected();
-    // Stable-size check: list then re-list after a short wait when size is changing.
     const parent = safe.slice(0, safe.lastIndexOf('/')) || '/';
     const name = safe.slice(safe.lastIndexOf('/') + 1);
-    const before = (await client.list(parent)).find((e) => e.name === name);
+    const stat = async () =>
+      (await client.list(parent)).find(
+        (entry) => entry.name === name && entry.type === '-',
+      );
+    const before = await stat();
     if (!before) throw new Error('sftp_file_missing');
-    if (Number(before.size) > maxBytes) throw new Error('sftp_file_too_large');
-    await new Promise((r) => setTimeout(r, 750));
-    const after = (await client.list(parent)).find((e) => e.name === name);
-    if (!after || Number(after.size) !== Number(before.size)) {
+    if (before.size > maxBytes) throw new Error('sftp_file_too_large');
+    const unchanged = (observed: typeof before | undefined) =>
+      observed?.size === before.size &&
+      observed.modifyTime === before.modifyTime;
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    if (!unchanged(await stat())) throw new Error('sftp_partial_upload');
+
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    const stream = client.createReadStream(safe);
+    const timer = setTimeout(
+      () => stream.destroy(new Error('sftp_download_timeout')),
+      30_000,
+    );
+    try {
+      for await (const chunk of stream) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        bytes += buffer.length;
+        if (bytes > maxBytes) throw new Error('sftp_file_too_large');
+        chunks.push(buffer);
+      }
+    } finally {
+      clearTimeout(timer);
+      stream.destroy();
+    }
+    if (bytes !== before.size || !unchanged(await stat())) {
       throw new Error('sftp_partial_upload');
     }
-    const buf = (await client.get(safe)) as Buffer;
-    const body = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
-    if (body.length > maxBytes) throw new Error('sftp_file_too_large');
+    const body = Buffer.concat(chunks, bytes);
     return {
       remotePath: safe,
       name,
       size: body.length,
-      modifyTimeMs: Number(after.modifyTime) || 0,
+      modifyTimeMs: Number(before.modifyTime) || 0,
       checksumSha256: createHash('sha256').update(body).digest('hex'),
       body,
     };

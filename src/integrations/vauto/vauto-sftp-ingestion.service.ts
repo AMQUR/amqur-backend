@@ -5,12 +5,18 @@ import {
   InventoryImportStatus,
   IntegrationProvider,
   Prisma,
+  VehicleStatus,
 } from '@prisma/client';
 import { createHash } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { InventoryFeedService } from '../../inventory-feed/inventory-feed.service';
 import { VehicleNormalizer } from '../../inventory-feed/normalizer/vehicle.normalizer';
 import { InventoryService } from '../../inventory/inventory.service';
+import { tryAcquireSftpIngestLock } from '../../inventory-sync/sftp-ingest-lock';
+import {
+  normalizeDialDifferenceCsv,
+  parseDialDifferenceCsv,
+} from './dial-difference-csv';
 import { MetricsService } from '../../observability/metrics.service';
 import { OpsAlertService } from '../../observability/ops-alert.service';
 import {
@@ -22,11 +28,7 @@ import { FixtureSftpTransport } from './sftp/fixture-sftp-transport';
 import { SftpGoClient } from './sftp/sftpgo-client';
 import type { InventorySftpTransport } from './sftp/sftp-transport';
 import type { InventoryFeedFormat } from '../core/inventory-feed.provider';
-import {
-  rawRecordsHaveVinHeader,
-  shouldRejectFeedValidation,
-  validateNormalizedFeedVehicles,
-} from './feed-record-validation';
+import { validateNormalizedFeedVehicles } from './feed-record-validation';
 
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
 
@@ -36,6 +38,8 @@ export type SftpIngestResult = {
     | 'SUCCEEDED'
     | 'REJECTED_ANOMALY'
     | 'FAILED'
+    | 'DRY_RUN'
+    | 'SKIPPED_LOCKED'
     | 'SKIPPED_DISABLED'
     | 'SKIPPED_NO_FILE'
     | 'SKIPPED_UNMAPPED_TENANT';
@@ -44,6 +48,14 @@ export type SftpIngestResult = {
   anomalies?: string[];
   preservedInventory?: boolean;
   detail?: string;
+  retryable?: boolean;
+  rows?: number;
+  inserts?: number;
+  updates?: number;
+  duplicates?: number;
+  rejected?: number;
+  missing?: number;
+  checksum?: string;
 };
 
 /**
@@ -151,39 +163,48 @@ export class VAutoSftpIngestionService {
   async runAllSources(opts?: {
     fixtureRoot?: string;
     onlyKeys?: string[];
+    dryRun?: boolean;
   }): Promise<SftpIngestResult[]> {
-    if (!this.isEnabled() && !opts?.fixtureRoot) {
-      return DIAL_DIFFERENCE_FEED_SOURCES.map((s) => ({
-        feedSourceKey: s.feedSourceKey,
-        status: 'SKIPPED_DISABLED' as const,
+    const sources = DIAL_DIFFERENCE_FEED_SOURCES.filter(
+      (source) =>
+        !opts?.onlyKeys?.length || opts.onlyKeys.includes(source.feedSourceKey),
+    );
+    if (!this.isEnabled() && !opts?.fixtureRoot && !opts?.dryRun) {
+      return sources.map((source) => ({
+        feedSourceKey: source.feedSourceKey,
+        status: 'SKIPPED_DISABLED',
       }));
     }
-    const transport = this.createTransport(opts?.fixtureRoot);
     const results: SftpIngestResult[] = [];
-    try {
-      for (const source of DIAL_DIFFERENCE_FEED_SOURCES) {
-        if (
-          opts?.onlyKeys?.length &&
-          !opts.onlyKeys.includes(source.feedSourceKey)
-        ) {
-          continue;
-        }
-        try {
-          results.push(await this.runOneSource(source, transport));
-        } catch (e: unknown) {
-          const msg = e instanceof Error ? e.message : String(e);
-          this.logger.error(
-            `SFTP ingest failed source=${source.feedSourceKey} err=${msg}`,
+    for (const source of sources) {
+      const transport = this.createTransport(opts?.fixtureRoot);
+      let release: (() => Promise<void>) | null = null;
+      try {
+        if (!opts?.dryRun) {
+          // The PostgreSQL transaction also serializes cross-condition changes for this tenant.
+          release = await tryAcquireSftpIngestLock(
+            undefined,
+            source.feedSourceKey,
           );
-          results.push({
-            feedSourceKey: source.feedSourceKey,
-            status: 'FAILED',
-            detail: msg.slice(0, 200),
-          });
+          if (!release) {
+            results.push({
+              feedSourceKey: source.feedSourceKey,
+              status: 'SKIPPED_LOCKED',
+            });
+            continue;
+          }
         }
+        results.push(await this.runOneSource(source, transport, opts?.dryRun));
+      } catch {
+        results.push({
+          feedSourceKey: source.feedSourceKey,
+          status: 'FAILED',
+          detail: 'ingest_or_lock_unavailable',
+          retryable: true,
+        });
+      } finally {
+        await Promise.allSettled([transport.dispose(), release?.()]);
       }
-    } finally {
-      await transport.dispose();
     }
     return results;
   }
@@ -191,311 +212,414 @@ export class VAutoSftpIngestionService {
   async runOneSource(
     source: DialDifferenceFeedSource,
     transport: InventorySftpTransport,
+    dryRun = false,
   ): Promise<SftpIngestResult> {
+    const feedSourceKey = source.feedSourceKey;
     const tenant = await this.prisma.tenant.findFirst({
       where: { slug: source.tenantSlug },
-      select: { id: true, slug: true },
+      select: { id: true },
     });
-    if (!tenant) {
-      return {
-        feedSourceKey: source.feedSourceKey,
-        status: 'SKIPPED_UNMAPPED_TENANT',
-        detail: `tenant slug ${source.tenantSlug} not found`,
-      };
-    }
-    const location = await this.prisma.location.findFirst({
-      where: { tenantId: tenant.id, slug: source.locationSlug },
-    });
-    if (!location) {
-      return {
-        feedSourceKey: source.feedSourceKey,
-        status: 'SKIPPED_UNMAPPED_TENANT',
-        detail: `location ${source.locationSlug} missing for ${source.tenantSlug}`,
-      };
-    }
+    const location =
+      tenant &&
+      (await this.prisma.location.findFirst({
+        where: { tenantId: tenant.id, slug: source.locationSlug },
+      }));
+    if (!tenant || !location)
+      return { feedSourceKey, status: 'SKIPPED_UNMAPPED_TENANT' };
 
-    const listed = await transport.list(source.remoteDir);
-    if (!listed.length) {
-      return {
-        feedSourceKey: source.feedSourceKey,
-        status: 'SKIPPED_NO_FILE',
-        detail: 'directory empty or unavailable',
-      };
-    }
-    // Prefer the newest eligible file.
-    listed.sort((a, b) => b.modifyTimeMs - a.modifyTimeMs);
-    const chosen = listed[0];
-
-    const run = await this.prisma.inventoryImportRun.create({
-      data: {
-        tenantId: tenant.id,
-        locationId: location.id,
-        provider: IntegrationProvider.VAUTO,
-        transport: 'SFTP',
-        feedSourceKey: source.feedSourceKey,
-        sourceCondition: source.condition,
-        status: InventoryImportStatus.PENDING,
-        sourceIdentifier: chosen.remotePath,
-        // Allowlisted remote path only — never a local raw export body.
-        rawArtifactPath: chosen.remotePath.slice(0, 500),
-      },
-    });
-
+    const feedScope = {
+      tenantId: tenant.id,
+      locationId: location.id,
+      feedSourceKey,
+    };
+    let receipt: Prisma.InventoryImportRunUncheckedCreateInput = {
+      ...feedScope,
+      provider: IntegrationProvider.VAUTO,
+      transport: 'SFTP',
+      sourceCondition: source.condition,
+      startedAt: new Date(),
+    };
+    let phase = 'download';
     try {
-      const file = await transport.download(chosen.remotePath, this.maxBytes());
-      const format = this.detectFormat(file.name, file.body);
-      if (!format) {
-        await this.prisma.inventoryImportRun.update({
-          where: { id: run.id },
-          data: {
-            status: InventoryImportStatus.FAILED,
-            errorMessage: 'unsupported_or_unknown_format',
-            checksum: file.checksumSha256,
-            completedAt: new Date(),
-          },
-        });
+      const files = await transport.list(source.remoteDir);
+      files.sort(
+        (a, b) =>
+          b.modifyTimeMs - a.modifyTimeMs || a.name.localeCompare(b.name),
+      );
+      const chosen = files[0];
+      if (!chosen) {
+        if (!dryRun) await this.reportFailure(receipt, 'no_export_file', false);
         return {
-          feedSourceKey: source.feedSourceKey,
-          status: 'FAILED',
-          runId: run.id,
-          detail: 'unsupported_or_unknown_format',
+          feedSourceKey,
+          status: 'SKIPPED_NO_FILE',
+          detail: 'no_export_file',
         };
       }
+      receipt = {
+        ...receipt,
+        sourceIdentifier: chosen.remotePath,
+        rawArtifactPath: chosen.remotePath,
+      };
+      if (files[1]?.modifyTimeMs === chosen.modifyTimeMs) {
+        if (!dryRun)
+          await this.reportFailure(receipt, 'ambiguous_latest_export', false);
+        return {
+          feedSourceKey,
+          status: 'REJECTED_ANOMALY',
+          anomalies: ['ambiguous_latest_export'],
+        };
+      }
+      const file = await transport.download(chosen.remotePath, this.maxBytes());
+      if (
+        file.modifyTimeMs !== chosen.modifyTimeMs ||
+        file.size !== chosen.size
+      ) {
+        throw new Error('sftp_partial_upload');
+      }
 
-      await this.prisma.inventoryImportRun.update({
-        where: { id: run.id },
-        data: {
-          status: InventoryImportStatus.DOWNLOADED,
-          format,
-          checksum: file.checksumSha256,
-        },
-      });
+      phase = 'validation';
+      const sourceModifiedAt = new Date(file.modifyTimeMs);
+      const format = this.detectFormat(file.name, file.body);
+      receipt = {
+        ...receipt,
+        sourceModifiedAt,
+        downloadedAt: new Date(),
+        checksum: file.checksumSha256,
+        format,
+      };
+      if (
+        !format ||
+        (format !== 'CSV' && !(transport instanceof FixtureSftpTransport)) ||
+        !Number.isFinite(file.modifyTimeMs) ||
+        file.modifyTimeMs <= 0 ||
+        file.modifyTimeMs > Date.now() + 60_000
+      ) {
+        throw new Error('invalid_export_metadata');
+      }
 
-      // Idempotent skip: same checksum already succeeded for this source.
-      const prior = await this.prisma.inventoryImportRun.findFirst({
-        where: {
-          feedSourceKey: source.feedSourceKey,
-          checksum: file.checksumSha256,
-          status: InventoryImportStatus.SUCCEEDED,
-          id: { not: run.id },
-        },
-        orderBy: { completedAt: 'desc' },
-      });
-      if (prior) {
-        await this.prisma.inventoryImportRun.update({
-          where: { id: run.id },
-          data: {
-            status: InventoryImportStatus.SUCCEEDED,
-            errorMessage: 'duplicate_checksum_skipped',
-            completedAt: new Date(),
-            recordCount: prior.recordCount,
-            validCount: prior.validCount,
+      const reconcile = async (
+        db: Prisma.TransactionClient,
+      ): Promise<SftpIngestResult> => {
+        phase = 'database';
+        const previous = await db.inventoryImportRun.findFirst({
+          where: { ...feedScope, status: InventoryImportStatus.SUCCEEDED },
+          orderBy: [
+            { sourceModifiedAt: { sort: 'desc', nulls: 'last' } },
+            { completedAt: 'desc' },
+          ],
+        });
+        if (
+          previous?.sourceModifiedAt &&
+          (previous.sourceModifiedAt > sourceModifiedAt ||
+            (previous.sourceModifiedAt.getTime() ===
+              sourceModifiedAt.getTime() &&
+              previous.checksum !== file.checksumSha256))
+        ) {
+          phase = 'validation';
+          throw new Error('out_of_order_export');
+        }
+
+        // A retry of the current export does not create receipts or touch vehicle rows.
+        if (
+          previous?.checksum === file.checksumSha256 &&
+          previous.sourceModifiedAt?.getTime() === sourceModifiedAt.getTime()
+        ) {
+          return {
+            feedSourceKey,
+            status: dryRun ? 'DRY_RUN' : 'SUCCEEDED',
+            runId: previous.id,
+            validCount: previous.validCount ?? 0,
+            duplicates: previous.validCount ?? 0,
+            checksum: file.checksumSha256,
+            detail: 'duplicate_checksum_skipped',
+            preservedInventory: true,
+          };
+        }
+
+        phase = 'validation';
+        const anomalies: string[] = [];
+        const records =
+          format === 'CSV'
+            ? parseDialDifferenceCsv(file.body)
+            : this.feed.parseFeed(format, file.body.toString('utf8'));
+        if (records.length > 10_000)
+          throw new Error('too_many_vehicle_records');
+        const expectedCondition = source.condition === 'new' ? 'N' : 'U';
+        if (
+          format === 'CSV' &&
+          records.some((row) => row.DealerId?.trim() !== source.dealerId)
+        ) {
+          anomalies.push('wrong_rooftop');
+        }
+        if (
+          format === 'CSV' &&
+          records.some(
+            (row) =>
+              row['New/Used']?.trim().toUpperCase() !== expectedCondition,
+          )
+        ) {
+          anomalies.push('wrong_condition');
+        }
+        const normalized = records
+          .map((row) =>
+            format === 'CSV'
+              ? normalizeDialDifferenceCsv(row, source.condition)
+              : VehicleNormalizer.normalize(row),
+          )
+          .filter((vehicle) => vehicle !== null);
+        const validated = validateNormalizedFeedVehicles(normalized);
+        const byVin = new Map(
+          normalized.map((vehicle) => [
+            vehicle.vin.toUpperCase().trim(),
+            vehicle,
+          ]),
+        );
+        const vehicles = validated.accepted.map((vehicle) => ({
+          ...byVin.get(vehicle.vin)!,
+          vin: vehicle.vin,
+          stock: vehicle.stock ?? undefined,
+          condition: source.condition,
+        }));
+        const rejected = records.length - vehicles.length;
+        anomalies.push(...validated.anomalies);
+        if (rejected) anomalies.push('invalid_vehicle_records');
+        const stockKeys = vehicles.flatMap((vehicle) =>
+          vehicle.stock ? [vehicle.stock.toUpperCase()] : [],
+        );
+        if (new Set(stockKeys).size !== stockKeys.length)
+          anomalies.push('duplicate_stock_in_feed');
+
+        phase = 'database';
+        const current = await db.vehicle.findMany({
+          where: {
+            tenantId: tenant.id,
+            OR: [
+              { feedSourceKey },
+              { vin: { in: vehicles.map((vehicle) => vehicle.vin) } },
+            ],
+          },
+          select: {
+            vin: true,
+            locationId: true,
+            feedSourceKey: true,
+            status: true,
           },
         });
+        const incoming = new Set(vehicles.map((vehicle) => vehicle.vin));
+        const currentSource = current.filter(
+          (vehicle) =>
+            vehicle.locationId === location.id &&
+            vehicle.feedSourceKey === feedSourceKey,
+        );
+        if (
+          current.some(
+            (vehicle) =>
+              incoming.has(vehicle.vin) &&
+              (vehicle.locationId !== location.id ||
+                vehicle.feedSourceKey !== feedSourceKey),
+          )
+        ) {
+          anomalies.push('existing_vin_owned_by_another_source');
+        }
+        if (vehicles.length < Math.max(1, location.inventoryMinRecords ?? 1))
+          anomalies.push('below_min_records');
+        const previousCount =
+          previous?.validCount ??
+          currentSource.filter(
+            (vehicle) =>
+              vehicle.status !== VehicleStatus.MISSING &&
+              vehicle.status !== VehicleStatus.REMOVED_FROM_LISTING,
+          ).length;
+        if (
+          previousCount > 20 &&
+          vehicles.length < Math.ceil(previousCount / 2)
+        ) {
+          anomalies.push('size_drop_anomaly');
+        }
+        const existing = new Set(currentSource.map((vehicle) => vehicle.vin));
+        const inserts = vehicles.filter(
+          (vehicle) => !existing.has(vehicle.vin),
+        ).length;
+        const duplicateContent = previous?.checksum === file.checksumSha256;
+        const result = {
+          feedSourceKey,
+          rows: records.length,
+          validCount: vehicles.length,
+          rejected,
+          inserts: duplicateContent ? 0 : inserts,
+          updates: duplicateContent ? 0 : vehicles.length - inserts,
+          duplicates: duplicateContent
+            ? vehicles.length
+            : validated.duplicateVinCount,
+          missing: currentSource.filter((vehicle) => !incoming.has(vehicle.vin))
+            .length,
+          checksum: file.checksumSha256,
+          anomalies,
+        };
+        receipt = {
+          ...receipt,
+          recordCount: result.rows,
+          validCount: result.validCount,
+          rejectedCount: result.rejected,
+          validatedAt: new Date(),
+          anomalyFlags: anomalies,
+        };
+        if (anomalies.length || dryRun) {
+          return {
+            ...result,
+            status: anomalies.length ? 'REJECTED_ANOMALY' : 'DRY_RUN',
+            preservedInventory: true,
+          };
+        }
+
+        phase = 'database';
+        const run = await db.inventoryImportRun.create({
+          data: {
+            ...receipt,
+            status: InventoryImportStatus.SUCCEEDED,
+            completedAt: new Date(),
+            errorMessage: duplicateContent
+              ? 'duplicate_checksum_skipped'
+              : null,
+          },
+        });
+        if (duplicateContent) {
+          // A republished identical export can advance the provider timestamp only.
+          await db.vehicle.updateMany({
+            where: { ...feedScope, vin: { in: [...incoming] } },
+            data: { sourceTimestamp: sourceModifiedAt },
+          });
+        } else {
+          await this.inventory.upsertVehicles(
+            tenant.id,
+            location.id,
+            vehicles,
+            {
+              source: `vauto_sftp:${feedSourceKey}`,
+              importRunId: run.id,
+              sourceTimestamp: sourceModifiedAt,
+              freshnessState: InventoryFreshnessState.FRESH,
+              feedSourceKey,
+              // The vendor has not defined which values confirm physical availability.
+              status: VehicleStatus.PENDING_RECONCILIATION,
+              publishPrices: this.publishPrices(),
+              publishPhotos: this.publishPhotos(),
+              tx: db,
+            },
+          );
+          await this.inventory.updateVehicleLifecycle(location.id, {
+            feedSourceKey,
+            snapshotStartedAt: run.startedAt,
+            tx: db,
+          });
+        }
         return {
-          feedSourceKey: source.feedSourceKey,
+          ...result,
           status: 'SUCCEEDED',
           runId: run.id,
-          validCount: prior.validCount ?? 0,
-          detail: 'duplicate_checksum_skipped',
-          preservedInventory: true,
+          preservedInventory: Boolean(duplicateContent),
         };
-      }
-
-      const previousCount = await this.prisma.vehicle.count({
-        where: {
-          tenantId: tenant.id,
-          locationId: location.id,
-          feedSourceKey: source.feedSourceKey,
-          status: {
-            in: ['AVAILABLE', 'IN_TRANSIT', 'HOLD', 'MISSING'],
-          },
-        },
-      });
-
-      await this.prisma.inventoryImportRun.update({
-        where: { id: run.id },
-        data: { status: InventoryImportStatus.VALIDATING },
-      });
-
-      const records = this.feed.parseFeed(format, file.body.toString('utf8'));
-      const rawRows = Array.isArray(records)
-        ? (records as Array<Record<string, unknown>>)
-        : [];
-      const hardSchema: string[] = [];
-      if (
-        format === 'CSV' &&
-        rawRows.length > 0 &&
-        !rawRecordsHaveVinHeader(rawRows)
-      ) {
-        hardSchema.push('schema_missing_vin_header');
-      }
-
-      const normalized = records
-        .map((r) => VehicleNormalizer.normalize(r))
-        .filter((v): v is NonNullable<typeof v> => v !== null);
-
-      const validated = validateNormalizedFeedVehicles(normalized);
-      const vehicles = validated.accepted.map((v) => {
-        const base = normalized.find(
-          (n) => n.vin.toUpperCase().trim() === v.vin,
-        )!;
-        return {
-          ...base,
-          vin: v.vin,
-          stock: v.stock ?? base.stock,
-          condition: source.condition,
-          source: `vauto_sftp:${source.feedSourceKey}`,
-        };
-      });
-
-      const anomalies: string[] = [...hardSchema, ...validated.anomalies];
-      anomalies.push(
-        ...shouldRejectFeedValidation(validated, {
-          requireVinHeader: format === 'CSV' && rawRows.length > 0,
-          hasVinHeader:
-            format !== 'CSV' ||
-            rawRows.length === 0 ||
-            rawRecordsHaveVinHeader(rawRows),
-        }).filter((a) => !anomalies.includes(a)),
-      );
-
-      const minRecords = location.inventoryMinRecords ?? 1;
-      if (vehicles.length < minRecords) {
-        anomalies.push(`below_min_records:${vehicles.length}<${minRecords}`);
-      }
-      if (vehicles.length === 0) anomalies.push('empty_normalized_inventory');
-      if (
-        previousCount > 20 &&
-        vehicles.length < Math.floor(previousCount * 0.2)
-      ) {
-        anomalies.push(
-          `size_drop_anomaly:prev=${previousCount},now=${vehicles.length}`,
-        );
-      }
-
-      // Duplicate VINs / missing VIN header / empty / size-drop → preserve LKG.
-      const reject =
-        hardSchema.length > 0 ||
-        validated.duplicateVinCount > 0 ||
-        anomalies.some(
-          (a) =>
-            a.startsWith('below_min_records') ||
-            a === 'empty_normalized_inventory' ||
-            a.startsWith('size_drop_anomaly') ||
-            a === 'schema_missing_vin_header',
-        );
-
-      if (reject) {
-        this.metrics.increment('inventory.sftp.import.rejected');
-        await this.prisma.inventoryImportRun.update({
-          where: { id: run.id },
-          data: {
-            status: InventoryImportStatus.REJECTED_ANOMALY,
-            recordCount: records.length,
-            validCount: vehicles.length,
-            rejectedCount:
-              records.length - vehicles.length + validated.rejectedCount,
-            anomalyFlags: anomalies as unknown as Prisma.InputJsonValue,
-            errorMessage: anomalies.join('; ').slice(0, 500),
-            completedAt: new Date(),
-          },
-        });
-        await this.opsAlerts.notify({
-          code: 'inventory.sftp.rejected_anomaly',
-          severity: 'warning',
-          summary: `SFTP feed rejected anomalies for ${source.feedSourceKey}`,
-          context: {
-            feedSourceKey: source.feedSourceKey,
-            anomalyCount: anomalies.length,
-            preservedInventory: true,
-          },
-        });
-        return {
-          feedSourceKey: source.feedSourceKey,
-          status: 'REJECTED_ANOMALY',
-          runId: run.id,
-          anomalies,
-          preservedInventory: true,
-        };
-      }
-
-      await this.prisma.$transaction(async (tx) => {
-        await tx.inventoryImportRun.update({
-          where: { id: run.id },
-          data: {
-            status: InventoryImportStatus.RECONCILING,
-            recordCount: records.length,
-            validCount: vehicles.length,
-            rejectedCount: validated.rejectedCount,
-          },
-        });
-
-        await this.inventory.upsertVehicles(tenant.id, location.id, vehicles, {
-          source: `vauto_sftp:${source.feedSourceKey}`,
-          importRunId: run.id,
-          freshnessState: InventoryFreshnessState.FRESH,
-          feedSourceKey: source.feedSourceKey,
-          publishPrices: this.publishPrices(),
-          publishPhotos: this.publishPhotos(),
-          tx,
-        });
-
-        await this.inventory.updateVehicleLifecycle(location.id, {
-          feedSourceKey: source.feedSourceKey,
-          snapshotStartedAt: run.startedAt,
-          tx,
-        });
-
-        await tx.inventoryImportRun.update({
-          where: { id: run.id },
-          data: {
-            status: InventoryImportStatus.SUCCEEDED,
-            completedAt: new Date(),
-          },
-        });
-      });
-      this.metrics.increment('inventory.sftp.import.succeeded');
-
-      return {
-        feedSourceKey: source.feedSourceKey,
-        status: 'SUCCEEDED',
-        runId: run.id,
-        validCount: vehicles.length,
-        preservedInventory: false,
       };
-    } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : String(e);
-      this.metrics.increment('inventory.sftp.import.failed');
-      await this.prisma.inventoryImportRun.update({
-        where: { id: run.id },
-        data: {
-          status: InventoryImportStatus.FAILED,
-          errorMessage: msg.slice(0, 500),
-          completedAt: new Date(),
-        },
-      });
-      const authish =
-        /auth|password|host_key|fingerprint|ECONN|timed?\s?out/i.test(msg);
-      await this.opsAlerts.notify({
-        code: authish
-          ? 'inventory.sftp.auth_or_transport_failed'
-          : 'inventory.sftp.import_failed',
-        severity: authish ? 'critical' : 'warning',
-        summary: `SFTP import failed for ${source.feedSourceKey}`,
-        context: {
-          feedSourceKey: source.feedSourceKey,
-          errorClass: authish ? 'auth_or_transport' : 'import',
-        },
-      });
+
+      const result = dryRun
+        ? await reconcile(this.prisma)
+        : await this.prisma.$transaction(
+            async (tx) => {
+              const [lock] = await tx.$queryRaw<Array<{ acquired: boolean }>>`
+          SELECT pg_try_advisory_xact_lock(hashtextextended(${'amqur:vauto:' + tenant.id}, 0)) AS acquired
+        `;
+              if (!lock?.acquired)
+                return { feedSourceKey, status: 'SKIPPED_LOCKED' as const };
+              return reconcile(tx);
+            },
+            { timeout: 45_000 },
+          );
+      if (!dryRun && result.status === 'REJECTED_ANOMALY') {
+        await this.reportFailure(
+          receipt,
+          result.anomalies?.join(',') ?? 'invalid_export',
+          true,
+        );
+      }
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const safeValidationErrors = [
+        'duplicate_csv_header',
+        'missing_required_csv_header',
+        'invalid_export_metadata',
+        'out_of_order_export',
+        'too_many_vehicle_records',
+      ];
+      const detail =
+        phase === 'validation'
+          ? safeValidationErrors.includes(message)
+            ? message
+            : 'invalid_export_schema'
+          : phase === 'database'
+            ? 'database_write_failed'
+            : /host_key|fingerprint|host verification/i.test(message)
+              ? 'sftp_host_key_mismatch'
+              : /auth|permission denied/i.test(message)
+                ? 'sftp_auth_failed'
+                : /partial_upload/i.test(message)
+                  ? 'sftp_partial_upload'
+                  : /file_too_large/i.test(message)
+                    ? 'sftp_file_too_large'
+                    : 'sftp_transport_failed';
+      const rejected =
+        phase === 'validation' || detail === 'sftp_file_too_large';
+      if (!dryRun) await this.reportFailure(receipt, detail, rejected);
       return {
-        feedSourceKey: source.feedSourceKey,
-        status: 'FAILED',
-        runId: run.id,
-        detail: msg.slice(0, 200),
+        feedSourceKey,
+        status: rejected ? 'REJECTED_ANOMALY' : 'FAILED',
+        detail,
+        retryable: [
+          'database_write_failed',
+          'sftp_partial_upload',
+          'sftp_transport_failed',
+        ].includes(detail),
         preservedInventory: true,
       };
     }
+  }
+
+  private async reportFailure(
+    receipt: Prisma.InventoryImportRunUncheckedCreateInput,
+    detail: string,
+    rejected: boolean,
+  ): Promise<void> {
+    const code = rejected
+      ? 'inventory.sftp.rejected_anomaly'
+      : `inventory.sftp.${detail}`;
+    this.metrics.increment(
+      rejected
+        ? 'inventory.sftp.import.rejected'
+        : 'inventory.sftp.import.failed',
+    );
+    await Promise.allSettled([
+      this.prisma.inventoryImportRun.create({
+        data: {
+          ...receipt,
+          status: rejected
+            ? InventoryImportStatus.REJECTED_ANOMALY
+            : InventoryImportStatus.FAILED,
+          completedAt: new Date(),
+          errorMessage: detail,
+        },
+      }),
+      this.opsAlerts.notify({
+        code,
+        severity: /auth|host_key|database/.test(detail)
+          ? 'critical'
+          : 'warning',
+        summary: `vAuto SFTP check failed for ${receipt.feedSourceKey}`,
+        context: {
+          feedSourceKey: receipt.feedSourceKey ?? null,
+          errorClass: detail,
+        },
+      }),
+    ]);
   }
 
   /** Resolve a source by key for ops/tests. */

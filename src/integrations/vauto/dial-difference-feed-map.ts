@@ -12,6 +12,7 @@ export type DialDifferenceCondition = 'new' | 'used';
 export type DialDifferenceFeedSource = {
   /** Stable key used for lifecycle isolation (e.g. chevy/new). */
   feedSourceKey: string;
+  dealerId: string;
   /** Absolute remote directory under the reader virtual root. */
   remoteDir: string;
   /** Expected AMQUR tenant slug (rooftop). */
@@ -27,6 +28,7 @@ export const DIAL_DIFFERENCE_FEED_SOURCES: readonly DialDifferenceFeedSource[] =
   [
     {
       feedSourceKey: 'chevy/new',
+      dealerId: 'dial_chevrolet_new',
       remoteDir: '/chevy/new',
       tenantSlug: 'dial-chevy-of-chicago',
       locationSlug: 'main',
@@ -35,6 +37,7 @@ export const DIAL_DIFFERENCE_FEED_SOURCES: readonly DialDifferenceFeedSource[] =
     },
     {
       feedSourceKey: 'chevy/used',
+      dealerId: 'dial_chevrolet_used',
       remoteDir: '/chevy/used',
       tenantSlug: 'dial-chevy-of-chicago',
       locationSlug: 'main',
@@ -43,6 +46,7 @@ export const DIAL_DIFFERENCE_FEED_SOURCES: readonly DialDifferenceFeedSource[] =
     },
     {
       feedSourceKey: 'nissan/new',
+      dealerId: 'dial_nissan_new',
       remoteDir: '/nissan/new',
       tenantSlug: 'dial-nissan-of-chicago',
       locationSlug: 'main',
@@ -51,6 +55,7 @@ export const DIAL_DIFFERENCE_FEED_SOURCES: readonly DialDifferenceFeedSource[] =
     },
     {
       feedSourceKey: 'nissan/used',
+      dealerId: 'dial_nissan_used',
       remoteDir: '/nissan/used',
       tenantSlug: 'dial-nissan-of-chicago',
       locationSlug: 'main',
@@ -59,6 +64,7 @@ export const DIAL_DIFFERENCE_FEED_SOURCES: readonly DialDifferenceFeedSource[] =
     },
     {
       feedSourceKey: 'infiniti/new',
+      dealerId: 'infiniti_chicago_new',
       remoteDir: '/infiniti/new',
       tenantSlug: 'infiniti-of-chicago',
       locationSlug: 'main',
@@ -67,6 +73,7 @@ export const DIAL_DIFFERENCE_FEED_SOURCES: readonly DialDifferenceFeedSource[] =
     },
     {
       feedSourceKey: 'infiniti/used',
+      dealerId: 'infiniti_chicago_used',
       remoteDir: '/infiniti/used',
       tenantSlug: 'infiniti-of-chicago',
       locationSlug: 'main',
@@ -75,6 +82,7 @@ export const DIAL_DIFFERENCE_FEED_SOURCES: readonly DialDifferenceFeedSource[] =
     },
     {
       feedSourceKey: 'cdjr_south/new',
+      dealerId: 'dial_cdjr_new',
       remoteDir: '/cdjr_south/new',
       tenantSlug: 'dial-cdjr-of-chicago',
       locationSlug: 'main',
@@ -83,6 +91,7 @@ export const DIAL_DIFFERENCE_FEED_SOURCES: readonly DialDifferenceFeedSource[] =
     },
     {
       feedSourceKey: 'cdjr_south/used',
+      dealerId: 'dial_cdjr_used',
       remoteDir: '/cdjr_south/used',
       tenantSlug: 'dial-cdjr-of-chicago',
       locationSlug: 'main',
@@ -91,6 +100,7 @@ export const DIAL_DIFFERENCE_FEED_SOURCES: readonly DialDifferenceFeedSource[] =
     },
     {
       feedSourceKey: 'jeep_north/new',
+      dealerId: 'jeep_of_chicago_new',
       remoteDir: '/jeep_north/new',
       tenantSlug: 'jeep-of-chicago',
       locationSlug: 'main',
@@ -99,6 +109,7 @@ export const DIAL_DIFFERENCE_FEED_SOURCES: readonly DialDifferenceFeedSource[] =
     },
     {
       feedSourceKey: 'jeep_north/used',
+      dealerId: 'jeep_of_chicago_used',
       remoteDir: '/jeep_north/used',
       tenantSlug: 'jeep-of-chicago',
       locationSlug: 'main',

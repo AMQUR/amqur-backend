@@ -16,7 +16,7 @@ describe('VAutoSftpIngestionService', () => {
   const importCreate = jest.fn();
   const importUpdate = jest.fn();
   const importFindFirst = jest.fn();
-  const vehicleCount = jest.fn();
+  const findManyVehicles = jest.fn();
   const tenantFindFirst = jest.fn();
   const locationFindFirst = jest.fn();
 
@@ -29,7 +29,7 @@ describe('VAutoSftpIngestionService', () => {
   const prismaMock = {
     tenant: { findFirst: tenantFindFirst },
     location: { findFirst: locationFindFirst },
-    vehicle: { count: vehicleCount },
+    vehicle: { findMany: findManyVehicles },
     inventoryImportRun: {
       create: importCreate,
       update: importUpdate,
@@ -37,7 +37,12 @@ describe('VAutoSftpIngestionService', () => {
     },
     $transaction: jest.fn(async (fn: (tx: unknown) => Promise<unknown>) =>
       fn({
-        inventoryImportRun: { update: importUpdate },
+        inventoryImportRun: {
+          create: importCreate,
+          findFirst: importFindFirst,
+        },
+        vehicle: { findMany: findManyVehicles },
+        $queryRaw: async () => [{ acquired: true }],
       }),
     ),
   };
@@ -61,6 +66,7 @@ describe('VAutoSftpIngestionService', () => {
   );
 
   beforeEach(() => {
+    jest.restoreAllMocks();
     jest.clearAllMocks();
     importCreate.mockResolvedValue({
       id: 'run-1',
@@ -68,7 +74,7 @@ describe('VAutoSftpIngestionService', () => {
     });
     importUpdate.mockResolvedValue({});
     importFindFirst.mockResolvedValue(null);
-    vehicleCount.mockResolvedValue(0);
+    findManyVehicles.mockResolvedValue([]);
     parseFeed.mockReturnValue([
       {
         vin: '1C4HJXDG0FW000001',
@@ -127,6 +133,112 @@ describe('VAutoSftpIngestionService', () => {
     expect(upsertVehicles).not.toHaveBeenCalled();
     expect(opsAlerts.notify).toHaveBeenCalled();
     await transport.dispose();
+  });
+
+  function csvTransport(csv: string) {
+    const body = Buffer.from(csv);
+    const file = {
+      name: 'inventory.csv',
+      remotePath: '/jeep_north/new/inventory.csv',
+      size: body.length,
+      modifyTimeMs: Date.now() - 1000,
+    };
+    return {
+      list: async () => [file],
+      download: async () => ({
+        ...file,
+        body,
+        checksumSha256: VAutoSftpIngestionService.checksum(body),
+      }),
+      dispose: async () => undefined,
+    };
+  }
+
+  const header =
+    'DealerId,VIN,Stock #,New/Used,Year,Make,Model,Series,Colour,Availability\n';
+  const validCsv =
+    header +
+    'jeep_of_chicago_new,1C4HJXDG0FW000001,ST-001,N,2025,Jeep,Wrangler,Sport,Black,\n';
+
+  it('normalizes actual CSV headers and stages an unconfirmed vehicle without exposing stock availability', async () => {
+    tenantFindFirst.mockResolvedValue({ id: 'tenant-jeep' });
+    locationFindFirst.mockResolvedValue({ id: 'loc-jeep' });
+    const source = service.source('jeep_north/new')!;
+    const result = await service.runOneSource(source, csvTransport(validCsv));
+    expect(result).toMatchObject({
+      status: 'SUCCEEDED',
+      inserts: 1,
+      updates: 0,
+      validCount: 1,
+    });
+    expect(upsertVehicles).toHaveBeenCalledWith(
+      'tenant-jeep',
+      'loc-jeep',
+      [
+        expect.objectContaining({
+          stock: 'ST-001',
+          trim: 'Sport',
+          color: 'Black',
+        }),
+      ],
+      expect.objectContaining({
+        status: 'PENDING_RECONCILIATION',
+        sourceTimestamp: expect.any(Date),
+      }),
+    );
+  });
+
+  it.each([
+    ['wrong_rooftop', validCsv.replace('jeep_of_chicago_new', 'dial_cdjr_new')],
+    ['wrong_condition', validCsv.replace(',N,', ',U,')],
+    ['existing_vin_owned_by_another_source', validCsv],
+    ['below_min_records', header],
+  ])('rejects %s without changing vehicles', async (anomaly, csv) => {
+    tenantFindFirst.mockResolvedValue({ id: 'tenant-jeep' });
+    locationFindFirst.mockResolvedValue({ id: 'loc-jeep' });
+    if (anomaly === 'existing_vin_owned_by_another_source') {
+      findManyVehicles.mockResolvedValue([
+        {
+          vin: '1C4HJXDG0FW000001',
+          locationId: 'loc-jeep',
+          feedSourceKey: 'jeep_north/used',
+        },
+      ]);
+    }
+    const result = await service.runOneSource(
+      service.source('jeep_north/new')!,
+      csvTransport(csv),
+    );
+    expect(result).toMatchObject({
+      status: 'REJECTED_ANOMALY',
+      anomalies: expect.arrayContaining([anomaly]),
+    });
+    expect(upsertVehicles).not.toHaveBeenCalled();
+  });
+
+  it('does not write receipts or vehicles for dry runs and checksum retries', async () => {
+    tenantFindFirst.mockResolvedValue({ id: 'tenant-jeep' });
+    locationFindFirst.mockResolvedValue({ id: 'loc-jeep' });
+    const source = service.source('jeep_north/new')!;
+    const transport = csvTransport(validCsv);
+    const file = await transport.download();
+    expect(await service.runOneSource(source, transport, true)).toMatchObject({
+      status: 'DRY_RUN',
+      inserts: 1,
+    });
+    importFindFirst.mockResolvedValue({
+      id: 'previous-run',
+      sourceModifiedAt: new Date(file.modifyTimeMs),
+      checksum: file.checksumSha256,
+      validCount: 1,
+    });
+    expect(await service.runOneSource(source, transport)).toMatchObject({
+      status: 'SUCCEEDED',
+      runId: 'previous-run',
+      duplicates: 1,
+    });
+    expect(importCreate).not.toHaveBeenCalled();
+    expect(upsertVehicles).not.toHaveBeenCalled();
   });
 
   it('detects XML/JSON/CSV formats without guessing unsupported bodies', () => {
@@ -208,7 +320,7 @@ describe('VAutoSftpIngestionService', () => {
       id: 'loc-jeep',
       inventoryMinRecords: 1,
     });
-    vehicleCount.mockResolvedValue(50);
+    importFindFirst.mockResolvedValue({ validCount: 50 });
     parseFeed.mockReturnValue([
       {
         vin: '1C4HJXDG0FW000001',
@@ -237,7 +349,7 @@ describe('VAutoSftpIngestionService', () => {
     ).toBe(true);
     expect(upsertVehicles).not.toHaveBeenCalled();
     expect(updateVehicleLifecycle).not.toHaveBeenCalled();
-    expect(importUpdate).toHaveBeenCalledWith(
+    expect(importCreate).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
           status: 'REJECTED_ANOMALY',

@@ -10,6 +10,8 @@ export type UpsertVehiclesMeta = {
   importRunId?: string;
   freshnessState?: InventoryFreshnessState;
   feedSourceKey?: string;
+  sourceTimestamp?: Date;
+  status?: VehicleStatus;
   /** When false, strip advertised price even if present in the feed. */
   publishPrices?: boolean;
   /** When false, strip photo URLs (rights not verified). */
@@ -128,6 +130,7 @@ export class InventoryService {
           transmission: v.transmission ?? null,
           fuelType: v.fuelType ?? null,
           color: v.color ?? null,
+          interiorColor: v.interiorColor,
           price,
           msrp,
           mileage: v.mileage ?? null,
@@ -138,11 +141,12 @@ export class InventoryService {
           ...(keepExplicitSold
             ? {}
             : {
-                status: VehicleStatus.AVAILABLE,
+                status: meta?.status ?? VehicleStatus.AVAILABLE,
                 listingRemovedAt: null,
                 explicitSoldEvidence: null,
               }),
           lastSeenAt: now,
+          sourceTimestamp: meta?.sourceTimestamp,
           source: source ?? v.source ?? undefined,
           importRunId: importRunId ?? undefined,
           freshnessState,
@@ -160,6 +164,7 @@ export class InventoryService {
           transmission: v.transmission ?? null,
           fuelType: v.fuelType ?? null,
           color: v.color ?? null,
+          interiorColor: v.interiorColor,
           price,
           msrp,
           mileage: v.mileage ?? null,
@@ -167,8 +172,9 @@ export class InventoryService {
           condition: v.condition ?? null,
           tenantId,
           locationId,
-          status: VehicleStatus.AVAILABLE,
+          status: meta?.status ?? VehicleStatus.AVAILABLE,
           lastSeenAt: now,
+          sourceTimestamp: meta?.sourceTimestamp,
           source: source ?? v.source ?? null,
           importRunId,
           freshnessState,
