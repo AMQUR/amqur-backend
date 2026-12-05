@@ -39,6 +39,7 @@ describe('VAutoSftpIngestionService', () => {
       fn({
         inventoryImportRun: {
           create: importCreate,
+          update: importUpdate,
           findFirst: importFindFirst,
         },
         vehicle: { findMany: findManyVehicles },

@@ -476,8 +476,7 @@ export class VAutoSftpIngestionService {
         const run = await db.inventoryImportRun.create({
           data: {
             ...receipt,
-            status: InventoryImportStatus.SUCCEEDED,
-            completedAt: new Date(),
+            status: InventoryImportStatus.RECONCILING,
             errorMessage: duplicateContent
               ? 'duplicate_checksum_skipped'
               : null,
@@ -513,6 +512,14 @@ export class VAutoSftpIngestionService {
             tx: db,
           });
         }
+        await db.inventoryImportRun.update({
+          where: { id: run.id },
+          data: {
+            status: InventoryImportStatus.SUCCEEDED,
+            completedAt: new Date(),
+          },
+        });
+        this.metrics.increment('inventory.sftp.import.succeeded');
         return {
           ...result,
           status: 'SUCCEEDED',
