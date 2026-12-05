@@ -220,7 +220,7 @@ export async function inventoryChanges(
       where: {
         tenantId,
         locationId,
-        status: { in: ['MISSING', 'PENDING_RECONCILIATION'] },
+        status: 'MISSING',
         updatedAt: { gte: since },
       },
       select: sel,

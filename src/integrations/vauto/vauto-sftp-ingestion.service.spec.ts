@@ -67,6 +67,7 @@ describe('VAutoSftpIngestionService', () => {
   );
 
   beforeEach(() => {
+    delete configMap.AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES;
     jest.restoreAllMocks();
     jest.clearAllMocks();
     importCreate.mockResolvedValue({
@@ -215,6 +216,21 @@ describe('VAutoSftpIngestionService', () => {
       anomalies: expect.arrayContaining([anomaly]),
     });
     expect(upsertVehicles).not.toHaveBeenCalled();
+  });
+
+  it('holds a source older than the configured freshness threshold', async () => {
+    configMap.AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES = '0.001';
+    tenantFindFirst.mockResolvedValue({ id: 'tenant-jeep' });
+    locationFindFirst.mockResolvedValue({ id: 'loc-jeep' });
+    const source = service.source('jeep_north/new')!;
+    expect(
+      await service.runOneSource(source, csvTransport(validCsv)),
+    ).toMatchObject({
+      status: 'REJECTED_ANOMALY',
+      detail: 'source_export_stale',
+    });
+    expect(upsertVehicles).not.toHaveBeenCalled();
+    expect(opsAlerts.notify).toHaveBeenCalled();
   });
 
   it('does not write receipts or vehicles for dry runs and checksum retries', async () => {

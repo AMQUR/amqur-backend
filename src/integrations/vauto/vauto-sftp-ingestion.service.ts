@@ -297,6 +297,17 @@ export class VAutoSftpIngestionService {
         throw new Error('invalid_export_metadata');
       }
 
+      const sourceAgeLimit = Number(
+        this.config.get<string>('AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES'),
+      );
+      if (
+        Number.isFinite(sourceAgeLimit) &&
+        sourceAgeLimit > 0 &&
+        Date.now() - file.modifyTimeMs > sourceAgeLimit * 60_000
+      ) {
+        throw new Error('source_export_stale');
+      }
+
       const reconcile = async (
         db: Prisma.TransactionClient,
       ): Promise<SftpIngestResult> => {
@@ -557,6 +568,7 @@ export class VAutoSftpIngestionService {
         'invalid_export_metadata',
         'out_of_order_export',
         'too_many_vehicle_records',
+        'source_export_stale',
       ];
       const detail =
         phase === 'validation'
