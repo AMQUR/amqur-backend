@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -15,10 +16,13 @@ import {
   ArrayMaxSize,
   IsArray,
   IsBoolean,
+  IsEnum,
   IsIn,
+  IsInt,
   IsObject,
   IsOptional,
   IsString,
+  Matches,
   MaxLength,
   MinLength,
 } from 'class-validator';
@@ -48,7 +52,8 @@ import {
   AppointmentService,
   STAFF_APPOINTMENT_QUEUE_STATUSES,
 } from '../appointments/appointment.service';
-import { AppointmentStatus } from '@prisma/client';
+import { AppointmentStatus, VehicleStatus } from '@prisma/client';
+import { Transform } from 'class-transformer';
 import { RooftopReadinessService } from './rooftop-readiness';
 import { AppraisalService } from '../trade/appraisal.service';
 import { IsNumber, Max, Min } from 'class-validator';
@@ -161,6 +166,53 @@ class ReplyFeedbackDto {
   @IsOptional() @IsString() @MaxLength(64) messageId?: string;
   @IsIn(REPLY_FEEDBACK) label!: (typeof REPLY_FEEDBACK)[number];
   @IsOptional() @IsString() @MaxLength(500) note?: string;
+}
+
+function parseInventoryInteger({ value }: { value: unknown }) {
+  return typeof value === 'string' && /^\d+$/.test(value)
+    ? Number(value)
+    : value;
+}
+
+class StaffInventorySearchQuery {
+  @IsOptional() @IsString() @MinLength(1) @MaxLength(64) tenantId?: string;
+  @IsOptional() @IsString() @MinLength(1) @MaxLength(64) locationId?: string;
+  @IsOptional() @Matches(/^[A-HJ-NPR-Z0-9]{17}$/i) vin?: string;
+  @IsOptional() @IsString() @MinLength(1) @MaxLength(40) stock?: string;
+  @IsOptional() @IsString() @MinLength(1) @MaxLength(60) make?: string;
+  @IsOptional() @IsString() @MinLength(1) @MaxLength(60) model?: string;
+  @IsOptional() @IsString() @MinLength(1) @MaxLength(60) trim?: string;
+  @IsOptional() @IsString() @MinLength(1) @MaxLength(100) q?: string;
+  @IsOptional() @IsIn(['new', 'used', 'certified']) condition?:
+    | 'new'
+    | 'used'
+    | 'certified';
+  @IsOptional() @IsEnum(VehicleStatus) status?: VehicleStatus;
+  @IsOptional()
+  @Transform(parseInventoryInteger)
+  @IsInt()
+  @Min(1886)
+  @Max(2199)
+  year?: number;
+  @IsOptional()
+  @Transform(parseInventoryInteger)
+  @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  minPrice?: number;
+  @IsOptional()
+  @Transform(parseInventoryInteger)
+  @IsInt()
+  @Min(0)
+  @Max(2147483647)
+  maxPrice?: number;
+  @IsOptional()
+  @Transform(parseInventoryInteger)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  limit?: number;
+  @IsOptional() @Matches(/^[A-Za-z0-9_-]{1,64}$/) cursor?: string;
 }
 
 const STAFF = ['SUPER_ADMIN', 'ADMIN', 'MANAGER', 'STAFF'] as const;
@@ -527,6 +579,27 @@ export class OperationsController {
       model: model?.trim().slice(0, 60),
       q: q?.trim().slice(0, 100),
     });
+  }
+
+  /** Paginated, staff-only vehicle details and counts with explicit filters. */
+  @Roles(...STAFF)
+  @Get('inventory/search')
+  searchInventory(
+    @CurrentUser() u: AuthUser,
+    @Query() query: StaffInventorySearchQuery,
+  ) {
+    const { tenantId, locationId, ...filters } = query;
+    if (
+      filters.minPrice !== undefined &&
+      filters.maxPrice !== undefined &&
+      filters.minPrice > filters.maxPrice
+    ) {
+      throw new BadRequestException('minPrice must not exceed maxPrice');
+    }
+    return this.ops.searchInventory(
+      this.scope(u, tenantId, locationId),
+      filters,
+    );
   }
 
   /** Import history + Dial Difference SFTP flag/credential presence (no secrets). */

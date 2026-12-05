@@ -58,7 +58,10 @@ function maskCreditJson(raw: unknown) {
 import { mergePolicy } from '../finance/financial-assumption-policy';
 import { isValidTimeZone, parseIsoDate } from '../common/time/zoned-time';
 import { redactCreditSensitive } from '../common/security/sensitive-data';
-import { InventoryEngine } from '../chat/engines/inventory.engine';
+import {
+  InventoryEngine,
+  type StaffInventorySearch,
+} from '../chat/engines/inventory.engine';
 import { VAutoSftpIngestionService } from '../integrations/vauto/vauto-sftp-ingestion.service';
 import { DIAL_DIFFERENCE_FEED_SOURCES } from '../integrations/vauto/dial-difference-feed-map';
 import { assignableStaffWhere } from '../leads/round-robin';
@@ -137,6 +140,17 @@ export class OperationsService {
       tenantId: scope.tenantId,
       locationId: scope.locationId,
       ...filters,
+    });
+  }
+
+  searchInventory(
+    scope: Scope,
+    filters: Omit<StaffInventorySearch, 'tenantId' | 'locationId'>,
+  ) {
+    return this.inventory.searchForStaff({
+      ...filters,
+      tenantId: scope.tenantId,
+      locationId: scope.locationId,
     });
   }
 

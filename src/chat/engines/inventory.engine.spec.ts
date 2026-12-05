@@ -17,6 +17,69 @@ describe('InventoryEngine.searchVehicles', () => {
     return findMany.mock.calls.at(-1)![0].where;
   };
 
+  it('omits all vAuto SFTP rows without a configured source age', async () => {
+    const env = { ...process.env };
+    delete env.AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES;
+    jest.replaceProperty(process, 'env', env);
+    try {
+      await engine.searchVehicles({ tenantId: 't1', includeInTransit: false });
+      expect(lastWhere().AND).toEqual(
+        expect.arrayContaining([
+          {
+            OR: [
+              { source: null },
+              { NOT: { source: { startsWith: 'vauto_sftp:' } } },
+            ],
+          },
+          { status: { in: ['AVAILABLE'] } },
+        ]),
+      );
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  it('requires verified status and a recent source timestamp for vAuto search and exact lookups', async () => {
+    const findFirst = jest.fn().mockResolvedValue(null);
+    const exactEngine = new InventoryEngine({
+      vehicle: { findMany, findFirst },
+    } as unknown as PrismaService);
+    const now = new Date('2026-12-05T19:15:00Z');
+    jest.useFakeTimers().setSystemTime(now);
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES: '60',
+    });
+    try {
+      const vautoClause = {
+        OR: expect.arrayContaining([
+          {
+            source: { startsWith: 'vauto_sftp:' },
+            freshnessState: 'FRESH',
+            status: { in: ['AVAILABLE', 'IN_TRANSIT'] },
+            sourceTimestamp: {
+              gte: new Date('2026-12-05T18:15:00Z'),
+              lte: now,
+            },
+          },
+        ]),
+      };
+      await exactEngine.searchVehicles({ tenantId: 't1' });
+      expect(lastWhere().AND).toContainEqual(vautoClause);
+      await exactEngine.getVehicleByVin('t1', '1C4RJFBG0MC100001');
+      await exactEngine.getVehicleByStock('t1', 'S1');
+      await exactEngine.getVehiclesByVin('t1', ['1C4RJFBG0MC100001']);
+      expect(findFirst.mock.calls.map(([args]) => args.where.AND)).toEqual([
+        [vautoClause],
+        [vautoClause],
+      ]);
+      expect(lastWhere().AND).toContainEqual(vautoClause);
+    } finally {
+      jest.restoreAllMocks();
+      jest.useRealTimers();
+    }
+  });
+
   it('applies maxPrice as price lte', async () => {
     await engine.searchVehicles({ tenantId: 't1', maxPrice: 40000 });
     const { AND } = lastWhere();
@@ -157,10 +220,11 @@ describe('vehicleHasFeature', () => {
 });
 
 describe('InventoryEngine.browseForStaff', () => {
+  const count = jest.fn();
   const findMany = jest.fn();
   const findFirst = jest.fn();
   const engine = new InventoryEngine({
-    vehicle: { findMany, findFirst },
+    vehicle: { count, findMany, findFirst },
   } as unknown as PrismaService);
 
   const dbRow = {
@@ -193,8 +257,91 @@ describe('InventoryEngine.browseForStaff', () => {
   beforeEach(() => {
     findMany.mockReset();
     findFirst.mockReset();
+    count.mockReset();
+    count.mockResolvedValue(0);
     findMany.mockResolvedValue([]);
     findFirst.mockResolvedValue(null);
+  });
+
+  it('pages a rooftop-scoped catalog and counts all matching pending inventory', async () => {
+    const sourceTimestamp = new Date('2026-12-05T18:00:00Z');
+    const pendingRow = {
+      ...dbRow,
+      source: 'vauto_sftp:jeep_north/used',
+      sourceTimestamp,
+      status: 'PENDING_RECONCILIATION',
+      photos: ['https://example.com/unapproved.jpg'],
+      msrp: 59000,
+    };
+    const now = new Date('2026-12-05T20:00:00Z');
+    jest.useFakeTimers().setSystemTime(now);
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES: '60',
+      AMQUR_VAUTO_PUBLISH_PRICES: 'false',
+      AMQUR_VAUTO_PUBLISH_PHOTOS: 'false',
+    });
+    try {
+      findMany.mockResolvedValue([pendingRow, { ...pendingRow, id: 'v2' }]);
+      count.mockResolvedValue(10);
+      const result = await engine.searchForStaff({
+        tenantId: 't1',
+        locationId: 'loc1',
+        cursor: 'v0',
+        limit: 1,
+        condition: 'used',
+        year: 2025,
+        trim: 'Sport',
+        status: 'PENDING_RECONCILIATION',
+      });
+      const filters = expect.arrayContaining([
+        { tenantId: 't1' },
+        { locationId: 'loc1' },
+        { condition: { in: ['used', 'Used', 'certified', 'Certified'] } },
+        { year: 2025 },
+        { trim: { contains: 'Sport', mode: 'insensitive' } },
+        { status: 'PENDING_RECONCILIATION' },
+      ]);
+      expect(count).toHaveBeenCalledWith({ where: { AND: filters } });
+      expect(findMany).toHaveBeenCalledWith({
+        where: { AND: filters, id: { gt: 'v0' } },
+        orderBy: { id: 'asc' },
+        take: 2,
+      });
+      expect(result).toEqual({
+        total: 10,
+        nextCursor: 'v1',
+        items: [
+          expect.objectContaining({
+            id: 'v1',
+            status: 'PENDING_RECONCILIATION',
+            lastSeenAt: sourceTimestamp.toISOString(),
+            freshnessState: 'STALE',
+            photos: [],
+            price: undefined,
+            msrp: undefined,
+          }),
+        ],
+      });
+    } finally {
+      jest.restoreAllMocks();
+      jest.useRealTimers();
+    }
+  });
+
+  it('scopes exact legacy staff queries to the selected location', async () => {
+    await engine.browseForStaff({
+      tenantId: 't1',
+      locationId: 'loc1',
+      stock: 'S1',
+    });
+    expect(findFirst).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        tenantId: 't1',
+        locationId: 'loc1',
+        stock: { equals: 'S1', mode: 'insensitive' },
+      }),
+    });
   });
 
   it('looks up a single VIN and does not run a broad search', async () => {
