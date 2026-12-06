@@ -6,6 +6,31 @@ jest.mock('node:net', () => ({ createConnection: jest.fn() }));
 jest.mock('ssh2-sftp-client');
 
 describe('SftpGoClient read deadlines', () => {
+  it('bounds the entire connect including a stalled SFTP subsystem response', async () => {
+    const destroy = jest.fn();
+    jest.mocked(createConnection).mockReturnValue({ destroy } as never);
+    jest.mocked(SftpClient).mockImplementation(
+      () =>
+        ({
+          connect: () => new Promise<never>(() => undefined),
+        }) as never,
+    );
+    const client = new SftpGoClient({
+      host: 'sftp.example.test',
+      port: 2022,
+      username: 'reader',
+      password: 'fixture',
+      hostFingerprintSha256: 'fixture',
+      readyTimeoutMs: 5,
+    });
+
+    await expect(client.list('/chevy/new')).rejects.toThrow(
+      'sftp_connect_timeout',
+    );
+    expect(destroy).toHaveBeenCalled();
+    await expect(client.dispose()).resolves.toBeUndefined();
+  });
+
   it('sets the ED25519 algorithm and destroys a stalled peer socket', async () => {
     const destroy = jest.fn();
     jest.mocked(createConnection).mockReturnValue({ destroy } as never);

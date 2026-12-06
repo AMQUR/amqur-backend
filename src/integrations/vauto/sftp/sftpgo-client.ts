@@ -41,28 +41,33 @@ export class SftpGoClient implements InventorySftpTransport {
       host: this.cfg.host,
       port: this.cfg.port,
     });
+    const readyTimeoutMs = this.cfg.readyTimeoutMs ?? 20_000;
     try {
-      await client.connect({
-        sock: socket,
-        algorithms: { serverHostKey: ['ssh-ed25519'] },
-        host: this.cfg.host,
-        port: this.cfg.port,
-        username: this.cfg.username,
-        password: this.cfg.password,
-        readyTimeout: this.cfg.readyTimeoutMs ?? 20_000,
-        // Fail closed on host-key mismatch — never accept a changed key silently.
-        hostVerifier: (key: Buffer) => {
-          const ok = hostKeyMatches(key, this.cfg.hostFingerprintSha256);
-          if (!ok) {
-            // Log fingerprint only (not the password).
+      await this.bounded(
+        client.connect({
+          sock: socket,
+          algorithms: { serverHostKey: ['ssh-ed25519'] },
+          host: this.cfg.host,
+          port: this.cfg.port,
+          username: this.cfg.username,
+          password: this.cfg.password,
+          readyTimeout: readyTimeoutMs,
+          // Fail closed on host-key mismatch — never accept a changed key silently.
+          hostVerifier: (key: Buffer) => {
+            const ok = hostKeyMatches(key, this.cfg.hostFingerprintSha256);
+            if (!ok) {
+              // Log fingerprint only (not the password).
 
-            console.warn(
-              `sftp_host_key_mismatch actual=${sshHostFingerprintSha256(key)}`,
-            );
-          }
-          return ok;
-        },
-      });
+              console.warn(
+                `sftp_host_key_mismatch actual=${sshHostFingerprintSha256(key)}`,
+              );
+            }
+            return ok;
+          },
+        }),
+        'sftp_connect_timeout',
+        { socket, timeoutMs: readyTimeoutMs },
+      );
     } catch (error) {
       socket.destroy();
       throw error;
@@ -156,9 +161,15 @@ export class SftpGoClient implements InventorySftpTransport {
     return this.bounded(client.list(path), 'sftp_list_timeout');
   }
 
-  private async bounded<T>(operation: Promise<T>, code: string): Promise<T> {
+  private async bounded<T>(
+    operation: Promise<T>,
+    code: string,
+    {
+      socket = this.socket,
+      timeoutMs = this.cfg.operationTimeoutMs ?? 10_000,
+    } = {},
+  ): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const socket = this.socket;
     try {
       return await Promise.race([
         operation,
@@ -166,7 +177,7 @@ export class SftpGoClient implements InventorySftpTransport {
           timer = setTimeout(() => {
             reject(new Error(code));
             socket?.destroy();
-          }, this.cfg.operationTimeoutMs ?? 10_000);
+          }, timeoutMs);
         }),
       ]);
     } finally {
