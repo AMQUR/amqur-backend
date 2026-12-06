@@ -1,3 +1,4 @@
+import { COMPOSE_PROMPT_VERSION } from '../chat/compose/conversation-composer.service';
 import {
   BadRequestException,
   ConflictException,
@@ -2667,7 +2668,7 @@ export class OperationsService {
       locationId: loc.id,
       name: loc.name,
       policyVersion: 'conv-policy-v1-2026-10',
-      composePromptVersion: 'compose-v2-2026-10-short',
+      composePromptVersion: COMPOSE_PROMPT_VERSION,
       chat: f.chat !== false,
       llmDisabled: f.llmDisabled === true,
       verboseReplies: f.verboseReplies === true,
