@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { customerInventoryFreshness } from '../integrations/vauto/customer-inventory-policy';
 import { PrismaService } from '../prisma/prisma.service';
 
 const KINDS = ['VEHICLE', 'OFFER', 'EVENT', 'ANNOUNCEMENT'] as const;
@@ -83,6 +84,7 @@ export class SpotlightsService {
           tenantId,
           vin: i.vehicleVin.toUpperCase(),
           status: { in: ['AVAILABLE', 'IN_TRANSIT'] },
+          AND: [customerInventoryFreshness()],
           OR: [{ locationId }, { locationId: null }],
           ...(process.env.NODE_ENV === 'production'
             ? { NOT: { source: 'synthetic_demo' } }
@@ -239,6 +241,7 @@ export class SpotlightsService {
             tenantId,
             vin: r.vehicleVin,
             status: { in: ['AVAILABLE', 'IN_TRANSIT'] },
+            AND: [customerInventoryFreshness(now)],
             ...(process.env.NODE_ENV === 'production'
               ? { NOT: { source: 'synthetic_demo' } }
               : {}),

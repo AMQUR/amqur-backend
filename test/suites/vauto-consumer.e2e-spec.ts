@@ -3,6 +3,8 @@ import { VehicleStatus } from '@prisma/client';
 import { GroupInventoryService } from '../../src/group-routing/group-inventory.service';
 import type { GroupGrant } from '../../src/group-routing/group-routing.types';
 import { InventoryEngine } from '../../src/chat/engines/inventory.engine';
+import { SavedVehiclesService } from '../../src/saved-vehicles/saved-vehicles.service';
+import { SpotlightsService } from '../../src/spotlights/spotlights.service';
 import {
   createE2eApp,
   E2eCtx,
@@ -206,5 +208,86 @@ describe('vAuto catalog HTTP and customer inventory reads (Postgres)', () => {
     expect(
       await engine.getVehicleByVin(alpha.tenant.id, STOCK.otherTenant),
     ).toBeNull();
+  });
+  it('applies customer eligibility when saving a vAuto vehicle', async () => {
+    const saved = ctx.app.get(SavedVehiclesService);
+    const scope = {
+      tenantId: alpha.tenant.id,
+      locationId: alpha.location.id,
+      conversationExternalKey: 'vauto-guard-test',
+    };
+    for (const vin of [STOCK.pending, STOCK.stale, STOCK.otherTenant]) {
+      await expect(saved.save({ ...scope, vin })).resolves.toEqual({
+        ok: false,
+        error: 'VEHICLE_NOT_FOUND',
+      });
+    }
+
+    process.env.AMQUR_VAUTO_PUBLISH_AVAILABILITY = 'false';
+    try {
+      await expect(
+        saved.save({ ...scope, vin: STOCK.available }),
+      ).resolves.toEqual({
+        ok: false,
+        error: 'VEHICLE_NOT_FOUND',
+      });
+      await expect(saved.list(scope)).resolves.toEqual([]);
+    } finally {
+      process.env.AMQUR_VAUTO_PUBLISH_AVAILABILITY = 'true';
+    }
+    await expect(
+      saved.save({ ...scope, vin: STOCK.available }),
+    ).resolves.toMatchObject({ ok: true });
+  });
+
+  it('filters vehicle spotlights before creation and on each public read', async () => {
+    const spotlights = ctx.app.get(SpotlightsService);
+    const tenantId = alpha.tenant.id;
+    const locationId = alpha.location.id;
+    const now = new Date();
+    const fixture = {
+      kind: 'VEHICLE' as const,
+      title: 'Wrangler spotlight',
+      body: 'See our Wrangler.',
+      startsAt: new Date(now.getTime() - 60_000).toISOString(),
+      endsAt: new Date(now.getTime() + 60_000).toISOString(),
+      vehicleVin: STOCK.available,
+    };
+    const active = () => spotlights.activeForStore(tenantId, locationId, now);
+    const create = (vehicleVin: string) =>
+      spotlights.create(tenantId, locationId, alpha.admin.id, {
+        ...fixture,
+        vehicleVin,
+      });
+
+    await expect(create(STOCK.pending)).rejects.toThrow(
+      'VIN is not in this store',
+    );
+    await expect(create(STOCK.stale)).rejects.toThrow(
+      'VIN is not in this store',
+    );
+    const approved = await ctx.prisma.spotlight.create({
+      data: {
+        ...fixture,
+        tenantId,
+        locationId,
+        status: 'APPROVED',
+        startsAt: new Date(fixture.startsAt),
+        endsAt: new Date(fixture.endsAt),
+      },
+    });
+    await expect(active()).resolves.toEqual([
+      expect.objectContaining({ id: approved.id }),
+    ]);
+
+    process.env.AMQUR_VAUTO_PUBLISH_AVAILABILITY = 'false';
+    try {
+      await expect(create(STOCK.available)).rejects.toThrow(
+        'VIN is not in this store',
+      );
+      await expect(active()).resolves.toEqual([]);
+    } finally {
+      process.env.AMQUR_VAUTO_PUBLISH_AVAILABILITY = 'true';
+    }
   });
 });
