@@ -33,7 +33,9 @@ describe('reply brevity guard', () => {
     expect(tooLong(long, 'short', 'explain why in detail')).toBe(false);
   });
   it('respects a store that opted into detailed replies', () => {
-    expect(tooLong(long, 'short', 'is it good in snow?', 'detailed')).toBe(false);
+    expect(tooLong(long, 'short', 'is it good in snow?', 'detailed')).toBe(
+      false,
+    );
   });
   it('never forces a reply shorter than a long required draft (disclosures)', () => {
     const draft = long;
