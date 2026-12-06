@@ -1427,7 +1427,7 @@ export class ChatOrchestrator {
     const wantsPerson = intents.includes('HUMAN_HANDOFF');
     if (!wantsPerson && !flags.typedContact) return null;
     // A request for a person goes to the handoff path when handoff is on AND this rooftop has
-    // a receiver that actually delivers it (CRM webhook or the store's handoff recipients).
+    // a receiver that actually delivers it (today: the CRM webhook only).
     // The capability flag alone is not a receiver.
     if (
       wantsPerson &&
