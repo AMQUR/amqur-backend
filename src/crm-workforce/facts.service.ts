@@ -1,3 +1,7 @@
+import {
+  customerInventoryFreshness,
+  VAUTO_SFTP_SOURCE,
+} from '../integrations/vauto/customer-inventory-policy';
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { dealerDirectoryFor } from '../dealer-directory/dealer-directory';
@@ -143,6 +147,7 @@ export class CrmWfFactsService {
         where: {
           tenantId: lead.tenantId,
           locationId: lead.locationId,
+          AND: [customerInventoryFreshness(now)],
           ...(vi.vin ? { vin: vi.vin } : { stock: vi.stock }),
         },
         select: {
@@ -156,13 +161,20 @@ export class CrmWfFactsService {
           status: true,
           freshnessState: true,
           lastSeenAt: true,
+          source: true,
+          sourceTimestamp: true,
         },
       });
+      const asOf = v?.source?.startsWith(VAUTO_SFTP_SOURCE)
+        ? v.sourceTimestamp
+        : v?.lastSeenAt;
       const fresh =
         !!v &&
         v.freshnessState === 'FRESH' &&
-        !!v.lastSeenAt &&
-        now.getTime() - v.lastSeenAt.getTime() <= INVENTORY_MAX_AGE_MS;
+        v.status !== 'PENDING_RECONCILIATION' &&
+        !!asOf &&
+        now.getTime() >= asOf.getTime() &&
+        now.getTime() - asOf.getTime() <= INVENTORY_MAX_AGE_MS;
       if (v && fresh) {
         vehicleAvailable = v.status === 'AVAILABLE';
         facts.push({
@@ -170,7 +182,7 @@ export class CrmWfFactsService {
           // Price is deliberately omitted: quoting one needs the fee-inclusive, sourced price flow.
           text: `${v.year} ${v.make} ${v.model}${v.trim ? ` ${v.trim}` : ''}, stock ${v.stock ?? 'n/a'}: ${vehicleAvailable ? 'listed as available in the inventory feed' : 'NOT currently listed as available'}`,
           sourceRecordId: `vehicle:${v.id}`,
-          asOf: v.lastSeenAt!.toISOString(),
+          asOf: asOf.toISOString(),
           verified: true,
           rooftopId,
         });
@@ -212,6 +224,7 @@ export class CrmWfFactsService {
           make: { equals: want.make, mode: 'insensitive' },
           model: { equals: want.model, mode: 'insensitive' },
           status: 'AVAILABLE',
+          AND: [customerInventoryFreshness(now)],
           freshnessState: 'FRESH',
           lastSeenAt: { gte: new Date(now.getTime() - INVENTORY_MAX_AGE_MS) },
           ...(want.vin ? { vin: { not: want.vin } } : {}),
@@ -227,6 +240,8 @@ export class CrmWfFactsService {
           trim: true,
           stock: true,
           lastSeenAt: true,
+          source: true,
+          sourceTimestamp: true,
         },
         orderBy: { lastSeenAt: 'desc' },
         take: 2,
@@ -236,7 +251,9 @@ export class CrmWfFactsService {
           kind: 'inventory',
           text: `Similar vehicle in stock: ${v.year} ${v.make} ${v.model}${v.trim ? ` ${v.trim}` : ''}, stock ${v.stock ?? 'n/a'}, listed as available in the inventory feed`,
           sourceRecordId: `vehicle:${v.id}`,
-          asOf: v.lastSeenAt!.toISOString(),
+          asOf: (v.source?.startsWith(VAUTO_SFTP_SOURCE)
+            ? v.sourceTimestamp
+            : v.lastSeenAt)!.toISOString(),
           verified: true,
           rooftopId,
         });

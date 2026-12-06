@@ -76,9 +76,15 @@ Absence from a feed is **not** a sale.
 
 New and Used are reconciled **separately** via `feedSourceKey`. A New-only delivery cannot remove Used stock. Empty or anomalous snapshots reject (`REJECTED_ANOMALY`) and preserve last-known-good.
 
-## Scheduler
+## Scheduler and operator evidence
 
-`InventorySyncService` (every 30m when `INVENTORY_SYNC_ENABLED=true`) runs HTTPS location feeds, then Dial Difference SFTP when `AMQUR_VAUTO_SFTP_ENABLED=true`. Concurrent SFTP runs are skipped.
+The dedicated worker starts an SFTP poll when `AMQUR_VAUTO_SFTP_ENABLED=true` and repeats it every `AMQUR_VAUTO_SFTP_POLL_MS` milliseconds (default 1,800,000). The legacy HTTPS job remains gated separately by `INVENTORY_SYNC_ENABLED`. Redis gates each feed independently. A single worker drains its in-flight pass before shutdown. Transient per-feed failures are retried after 5, 10, and 20 seconds.
+
+The polling interval is a check frequency. Set `AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES` after confirmation of the vendor's export cadence and timestamp semantics. Until then, Command Center reports the source timestamp with age-policy status unknown.
+
+Command Center **Knowledge → Inventory** derives status from the worker's import evidence. It shows the latest recorded export, download and validation, the last import that materially changed inventory, row reconciliation, recorded inventory, availability, and the last error. Exact checksum replays need no additional import receipt.
+
+Critical worker failures use the existing `OPS_ALERT_WEBHOOK_URL` notification path. Delivery must be verified against an approved staging recipient before marking remote alerts operational.
 
 ## Out of scope / protected
 

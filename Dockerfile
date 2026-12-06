@@ -29,6 +29,8 @@ COPY --from=build /app/scripts/seed-isolated-staging-five-rooftops.ts ./scripts/
 # Identity-only bootstrap of the five real Dial rooftops (fail-closed; see scripts/lib/dial-bootstrap-gate.ts).
 COPY --from=build /app/scripts/bootstrap-dial-rooftops.ts ./scripts/
 COPY --from=build /app/scripts/diagnose-vauto-sftp-readonly.mjs ./scripts/
+COPY --from=build /app/scripts/vauto-staging-import.cjs ./scripts/
+
 COPY --from=build /app/scripts/lib ./scripts/lib
 COPY --from=build /app/src/config ./src/config
 COPY --from=build /app/tsconfig.json ./tsconfig.json

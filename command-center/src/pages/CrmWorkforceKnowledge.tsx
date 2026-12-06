@@ -9,7 +9,24 @@ const loc = (l: string) => `locationId=${encodeURIComponent(l)}`;
 
 type HealthItem = { item: string; department: string | null; status: string; source: string | null; verifiedAt: string | null; detail: string; fixAt: string };
 type Entry = { id: string; kind: string; department: string | null; title: string; body: string; data: Record<string, string> | null; source: string; status: string; state: string; verifiedAt: string; expiresAt: string | null; proposedById: string | null; reviewNote: string | null };
-type Feed = { feedSourceKey: string; name: string; state: string; lastSuccessAt: string | null; vehiclesAvailable: number; missingDependency: string[] };
+type Feed = {
+  feedSourceKey: string;
+  name: string;
+  state: string;
+  connected: boolean | null;
+  latestExportAt: string | null;
+  lastDownloadAt: string | null;
+  lastValidationAt: string | null;
+  lastSuccessAt: string | null;
+  rowCount: number | null;
+  validRowCount: number | null;
+  invalidRowCount: number | null;
+  currentInventoryCount: number;
+  vehiclesAvailable: number;
+  freshness: 'unknown' | 'fresh' | 'stale';
+  lastError: string | null;
+  importDurationMs: number | null;
+};
 type Car = { vin: string; stock: string | null; year: number; make: string; model: string; trim: string | null; color: string | null; condition: string | null; status: string; freshnessState: string; lastSeenAt: string | null; price: number | null };
 
 export const healthTone = (s: string): Tone => (s === 'OK' ? 'ok' : s === 'PENDING' ? 'info' : s === 'MISSING' || s === 'BLOCKED' ? 'warn' : 'bad');
@@ -109,6 +126,7 @@ export function KnowledgeTab({ locationId, isManager, isAdmin }: { locationId: s
         )}
       </Card>
       <InventoryCard locationId={locationId} />
+      <InventoryChangesCard locationId={locationId} />
     </>
   );
 }
@@ -149,7 +167,7 @@ function ProposeForm({ locationId, act, busy }: { locationId: string; act: (fn: 
 }
 
 function InventoryCard({ locationId }: { locationId: string }) {
-  const feeds = useAsync(() => api<{ feeds: Feed[]; syncEnabled: boolean; sftpEnabled: boolean; sftpCredentials: boolean; pricesPublished: boolean }>(`${BASE}/inventory/feeds?${loc(locationId)}`), [locationId]);
+  const feeds = useAsync(() => api<{ feeds: Feed[]; freshnessPolicyMinutes: number | null; pricesPublished: boolean }>(`${BASE}/inventory/feeds?${loc(locationId)}`), [locationId]);
   const [q, setQ] = useState('');
   const [res, setRes] = useState<{ by: string; results: Car[] } | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -157,14 +175,42 @@ function InventoryCard({ locationId }: { locationId: string }) {
     <Card title="Inventory">
       <ErrorNote error={feeds.error ?? err} />
       {feeds.data && (
-        <table className="table">
-          <thead><tr><th>Feed</th><th>State</th><th>Vehicles</th><th>Last success</th><th>Missing</th></tr></thead>
-          <tbody>{feeds.data.feeds.map((f) => (
-            <tr key={f.feedSourceKey}><td>{f.name}</td><td><Badge tone={f.state === 'ARRIVING' ? 'ok' : f.state === 'STALE' ? 'warn' : 'bad'}>{f.state.replace('_', ' ').toLowerCase()}</Badge></td><td>{f.vehiclesAvailable}</td><td>{f.lastSuccessAt ? ago(f.lastSuccessAt) : 'never'}</td><td className="small">{f.missingDependency.join('; ') || '—'}</td></tr>
-          ))}</tbody>
-        </table>
+        <div style={{ overflowX: 'auto' }}>
+          <table className="table">
+            <thead>
+              <tr><th>Feed</th><th>Status</th><th>Export</th><th>Validation</th><th>Import</th><th>Inventory</th></tr>
+            </thead>
+            <tbody>
+              {feeds.data.feeds.map((feed) => (
+                <tr key={feed.feedSourceKey}>
+                  <td>{feed.name}</td>
+                  <td>
+                    <Badge tone={feed.state === 'ARRIVING' ? 'ok' : feed.state === 'STALE' ? 'warn' : 'bad'}>{feed.state.replaceAll('_', ' ').toLowerCase()}</Badge>
+                    <div className="small">Connection {feed.connected === null ? 'unverified' : feed.connected ? 'verified' : 'failed'}</div>
+                    {feed.lastError && <div className="small">{feed.lastError}</div>}
+                  </td>
+                  <td>
+                    {feed.latestExportAt ? fmtDate(feed.latestExportAt) : '—'}
+                    <div className="small">Last recorded read {feed.lastDownloadAt ? ago(feed.lastDownloadAt) : '—'}</div>
+                    <div className="small">{feed.freshness === 'unknown' ? 'Freshness unknown' : feed.freshness}</div>
+                  </td>
+                  <td>
+                    {feed.lastValidationAt ? fmtDate(feed.lastValidationAt) : '—'}
+                    {feed.rowCount !== null && <div className="small">{feed.validRowCount ?? '—'} valid · {feed.invalidRowCount ?? '—'} rejected · {feed.rowCount} rows</div>}
+                  </td>
+                  <td>
+                    {feed.lastSuccessAt ? fmtDate(feed.lastSuccessAt) : '—'}
+                    {feed.importDurationMs !== null && <div className="small">{(feed.importDurationMs / 1_000).toFixed(1)} s</div>}
+                  </td>
+                  <td>{feed.currentInventoryCount} recorded<div className="small">{feed.vehiclesAvailable} available or in transit</div></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
-      {feeds.data && !feeds.data.pricesPublished && <p className="muted small">Prices from the feed are not published (AMQUR_VAUTO_PUBLISH_PRICES is off), so agents never quote a price.</p>}
+      {feeds.data && feeds.data.freshnessPolicyMinutes === null && <p className="muted small">The vAuto delivery schedule has not been confirmed.</p>}
+      {feeds.data && !feeds.data.pricesPublished && <p className="muted small">This rooftop has no published prices from these feeds.</p>}
       <form className="row" onSubmit={async (e) => {
         e.preventDefault();
         setErr(null);
@@ -184,6 +230,27 @@ function InventoryCard({ locationId }: { locationId: string }) {
             <tr key={c.vin}><td>{c.year} {c.make} {c.model} {c.trim ?? ''}<div className="muted small">{[c.condition, c.color].filter(Boolean).join(' · ')}</div></td><td className="small">{c.stock ?? '—'}<div className="muted">{c.vin}</div></td><td><Badge tone={c.status === 'AVAILABLE' ? 'ok' : 'warn'}>{c.status.toLowerCase().replace('_', ' ')}</Badge></td><td className="small">{c.freshnessState.toLowerCase()} · {c.lastSeenAt ? ago(c.lastSeenAt) : 'never seen'}</td></tr>
           ))}</tbody>
         </table>
+      ))}
+    </Card>
+  );
+}
+
+type Change = { vin: string; stock: string | null; year: number; make: string; model: string; trim: string | null; status: string };
+/** Recent inventory movement: added, missing from the feed, removed; and VINs another store also lists. */
+function InventoryChangesCard({ locationId }: { locationId: string }) {
+  const c = useAsync(() => api<{ added: Change[]; missing: Change[]; removed: Change[]; duplicateVinsElsewhere: Array<{ vin: string; alsoListedBy: string }> }>(`${BASE}/inventory/changes?hours=24&${loc(locationId)}`), [locationId]);
+  const d = c.data;
+  const row = (v: Change) => <li key={v.vin} className="small">{v.year} {v.make} {v.model} {v.trim ?? ''} · stock {v.stock ?? '—'} · {v.status.toLowerCase().replace('_', ' ')}</li>;
+  return (
+    <Card title="Inventory changes (24 h)">
+      <ErrorNote error={c.error} />
+      {d && (!d.added.length && !d.missing.length && !d.removed.length && !d.duplicateVinsElsewhere.length ? <Empty>No inventory changes recorded in the last 24 hours.</Empty> : (
+        <div className="grid2">
+          <div><strong>Added ({d.added.length})</strong><ul>{d.added.slice(0, 20).map(row)}</ul></div>
+          <div><strong>Missing from the feed ({d.missing.length})</strong><ul>{d.missing.slice(0, 20).map(row)}</ul><p className="muted small">Missing is not sold: no sale is recorded without the vendor’s evidence.</p></div>
+          <div><strong>Removed ({d.removed.length})</strong><ul>{d.removed.slice(0, 20).map(row)}</ul></div>
+          {!!d.duplicateVinsElsewhere.length && <div><Badge tone="warn">same VIN at another store</Badge><ul>{d.duplicateVinsElsewhere.map((x) => <li key={x.vin + x.alsoListedBy} className="small">{x.vin} — also listed by {x.alsoListedBy}</li>)}</ul></div>}
+        </div>
       ))}
     </Card>
   );

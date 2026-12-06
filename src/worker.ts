@@ -16,6 +16,7 @@ import { OutboxProcessorService } from './integrations/core/outbox-processor.ser
 import { MetaLeadsInboxProcessor } from './integrations/meta/meta-leads-inbox.processor';
 import { CrmWfEngineService } from './crm-workforce/engine.service';
 import { CrmWfReportSchedulerService } from './crm-workforce/report-scheduler.service';
+import { VAutoSftpSchedulerService } from './inventory-sync/vauto-sftp-scheduler.service';
 
 async function bootstrap() {
   process.env.PROCESS_ROLE = process.env.PROCESS_ROLE || 'worker';
@@ -106,6 +107,8 @@ async function bootstrap() {
     ? setInterval(metaTick, metaLeadPollMs)
     : null;
 
+  const stopInventory = app.get(VAutoSftpSchedulerService).start();
+
   const shutdown = async (signal: string) => {
     logger.log(`Received ${signal}; shutting down`);
     clearInterval(handle);
@@ -113,6 +116,7 @@ async function bootstrap() {
     if (crmWfHandle) clearInterval(crmWfHandle);
     if (reportHandle) clearInterval(reportHandle);
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await stopInventory();
     await app.close();
     process.exit(0);
   };

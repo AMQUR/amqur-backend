@@ -1,5 +1,11 @@
+import {
+  customerInventoryFreshness,
+  OTHER_INVENTORY_SOURCES,
+  VAUTO_SFTP_SOURCE,
+  vautoAgeLimitMs,
+} from '../../integrations/vauto/customer-inventory-policy';
 import { Injectable } from '@nestjs/common';
-import { Prisma, Vehicle } from '@prisma/client';
+import { Prisma, Vehicle, VehicleStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import type { InventoryVehicle } from '../types/vehicle.types';
 import { FEATURE_SYNONYMS } from '../understanding/turn-understanding';
@@ -31,6 +37,36 @@ export type InventoryCriteria = {
   sortBy?: 'price_asc' | 'price_desc' | 'miles_asc' | 'newest';
   limit?: number;
 };
+
+export type StaffInventoryFilters = {
+  tenantId: string;
+  locationId?: string | null;
+  vin?: string;
+  stock?: string;
+  make?: string;
+  model?: string;
+  q?: string;
+  limit?: number;
+};
+
+export type StaffInventorySearch = StaffInventoryFilters & {
+  year?: number;
+  trim?: string;
+  condition?: 'new' | 'used' | 'certified';
+  status?: VehicleStatus;
+  minPrice?: number;
+  maxPrice?: number;
+  cursor?: string;
+};
+
+function vautoCardFreshness(v: Vehicle): Vehicle['freshnessState'] {
+  if (!v.sourceTimestamp) return 'UNAVAILABLE';
+  if (v.freshnessState !== 'FRESH') return v.freshnessState;
+  const ageLimit = vautoAgeLimitMs();
+  const age = Date.now() - v.sourceTimestamp.getTime();
+  if (ageLimit === null || age < 0) return 'UNAVAILABLE';
+  return age > ageLimit ? 'STALE' : 'FRESH';
+}
 
 export function vehicleHasFeature(
   features: unknown,
@@ -108,6 +144,11 @@ export class InventoryEngine {
   static toCard(
     v: Vehicle,
   ): InventoryVehicle & { features?: string[]; condition?: string | null } {
+    const fromVauto = v.source?.startsWith(VAUTO_SFTP_SOURCE) === true;
+    const showPrice =
+      !fromVauto || process.env.AMQUR_VAUTO_PUBLISH_PRICES === 'true';
+    const showPhotos =
+      !fromVauto || process.env.AMQUR_VAUTO_PUBLISH_PHOTOS === 'true';
     return {
       id: v.id,
       vin: v.vin,
@@ -116,32 +157,36 @@ export class InventoryEngine {
       make: v.make,
       model: v.model,
       trim: v.trim ?? undefined,
-      price: v.price ?? undefined,
-      msrp: v.msrp ?? undefined,
+      price: showPrice ? (v.price ?? undefined) : undefined,
+      msrp: showPrice ? (v.msrp ?? undefined) : undefined,
       mileage: v.mileage ?? undefined,
       color: v.color ?? undefined,
       drivetrain: v.drivetrain ?? undefined,
       bodyType: v.bodyType ?? undefined,
       transmission: v.transmission ?? undefined,
       fuelType: v.fuelType ?? undefined,
-      photos: Array.isArray(v.photos)
-        ? (v.photos as unknown[])
-            .filter(
-              (p): p is string =>
-                typeof p === 'string' && /^https:\/\//.test(p),
-            )
-            .slice(0, 12)
-        : [],
+      photos:
+        showPhotos && Array.isArray(v.photos)
+          ? (v.photos as unknown[])
+              .filter(
+                (p): p is string =>
+                  typeof p === 'string' && /^https:\/\//.test(p),
+              )
+              .slice(0, 12)
+          : [],
       features: Array.isArray(v.features)
         ? (v.features as unknown[]).map(String).slice(0, 60)
         : undefined,
       condition: v.condition,
       status: v.status,
       locationId: v.locationId,
-      lastSeenAt: v.lastSeenAt ? v.lastSeenAt.toISOString() : null,
+      lastSeenAt:
+        (fromVauto ? v.sourceTimestamp : v.lastSeenAt)?.toISOString() ?? null,
       source: v.source ?? null,
       simulated: v.source === SYNTHETIC_SOURCE,
-      freshnessState: v.freshnessState ?? null,
+      freshnessState: fromVauto
+        ? vautoCardFreshness(v)
+        : (v.freshnessState ?? null),
     };
   }
 
@@ -149,6 +194,7 @@ export class InventoryEngine {
     const AND: Prisma.VehicleWhereInput[] = [
       InventoryEngine.ownerScope(c.tenantId),
       InventoryEngine.liveOnly(),
+      customerInventoryFreshness(),
       {
         status: {
           in:
@@ -171,7 +217,15 @@ export class InventoryEngine {
       });
     if (c.year) AND.push({ year: c.year });
     if (c.yearMin) AND.push({ year: { gte: c.yearMin } });
-    if (c.maxPrice) AND.push({ price: { lte: c.maxPrice } });
+    const priceSort = c.sortBy === 'price_asc' || c.sortBy === 'price_desc';
+    if (c.maxPrice !== undefined) AND.push({ price: { lte: c.maxPrice } });
+    if (priceSort) AND.push({ price: { not: null } });
+    if (
+      (c.maxPrice !== undefined || priceSort) &&
+      process.env.AMQUR_VAUTO_PUBLISH_PRICES !== 'true'
+    ) {
+      AND.push(OTHER_INVENTORY_SOURCES);
+    }
     if (c.maxMileage) AND.push({ mileage: { lte: c.maxMileage } });
     if (c.color)
       AND.push({ color: { contains: c.color, mode: 'insensitive' } });
@@ -261,6 +315,7 @@ export class InventoryEngine {
         ...InventoryEngine.ownerScope(tenantId),
         vin: { in: vins.map((v) => v.toUpperCase()) },
         ...InventoryEngine.liveOnly(),
+        AND: [customerInventoryFreshness()],
       },
     });
     const byVin = new Map(rows.map((r) => [r.vin, InventoryEngine.toCard(r)]));
@@ -269,13 +324,14 @@ export class InventoryEngine {
       .filter((v): v is NonNullable<typeof v> => !!v);
   }
 
-  /** Returns the row regardless of status — callers MUST check `status` before claiming availability. */
+  /** Caller must check status before claiming availability. vAuto requires a current sellable source. */
   async getVehicleByVin(tenantId: string, vin: string) {
     const row = await this.prisma.vehicle.findFirst({
       where: {
         ...InventoryEngine.ownerScope(tenantId),
         vin: vin.toUpperCase(),
         ...InventoryEngine.liveOnly(),
+        AND: [customerInventoryFreshness()],
       },
     });
     return row ? InventoryEngine.toCard(row) : null;
@@ -287,6 +343,7 @@ export class InventoryEngine {
         ...InventoryEngine.ownerScope(tenantId),
         stock: { equals: stock, mode: 'insensitive' },
         ...InventoryEngine.liveOnly(),
+        AND: [customerInventoryFreshness()],
       },
     });
     return row ? InventoryEngine.toCard(row) : null;
@@ -319,33 +376,83 @@ export class InventoryEngine {
    * Command Center browse — same Vehicle table as chat, all lifecycle statuses, no
    * customer-facing availability claims (callers display `status` verbatim).
    */
-  async browseForStaff(c: {
-    tenantId: string;
-    locationId?: string | null;
-    vin?: string;
-    stock?: string;
-    make?: string;
-    model?: string;
-    q?: string;
-    limit?: number;
-  }) {
+  async browseForStaff(c: StaffInventoryFilters) {
     const vin = c.vin?.trim();
-    if (vin) {
-      const row = await this.getVehicleByVin(c.tenantId, vin);
-      return row ? [row] : [];
-    }
     const stock = c.stock?.trim();
-    if (stock) {
-      const row = await this.getVehicleByStock(c.tenantId, stock);
-      return row ? [row] : [];
+    if (vin || stock) {
+      const row = await this.prisma.vehicle.findFirst({
+        where: {
+          tenantId: c.tenantId,
+          ...(c.locationId ? { locationId: c.locationId } : {}),
+          ...InventoryEngine.liveOnly(),
+          ...(vin
+            ? { vin: vin.toUpperCase() }
+            : { stock: { equals: stock, mode: 'insensitive' } }),
+        },
+      });
+      return row ? [InventoryEngine.toCard(row)] : [];
     }
 
+    const rows = await this.prisma.vehicle.findMany({
+      where: { AND: this.staffSearchClauses(c, true) },
+      orderBy: [{ lastSeenAt: 'desc' }, { createdAt: 'desc' }],
+      take: Math.min(c.limit ?? 50, 100),
+    });
+    return rows.map(InventoryEngine.toCard);
+  }
+
+  async searchForStaff(c: StaffInventorySearch) {
+    const AND = this.staffSearchClauses(c);
+    if (c.vin) AND.push({ vin: c.vin.toUpperCase() });
+    if (c.stock) AND.push({ stock: { equals: c.stock, mode: 'insensitive' } });
+    if (c.status) AND.push({ status: c.status });
+    if (c.year) AND.push({ year: c.year });
+    if (c.trim) AND.push({ trim: { contains: c.trim, mode: 'insensitive' } });
+    if (c.condition) {
+      AND.push(
+        c.condition === 'used'
+          ? { condition: { in: ['used', 'Used', 'certified', 'Certified'] } }
+          : { condition: { equals: c.condition, mode: 'insensitive' } },
+      );
+    }
+    if (c.minPrice !== undefined || c.maxPrice !== undefined) {
+      AND.push({ price: { gte: c.minPrice, lte: c.maxPrice } });
+      if (process.env.AMQUR_VAUTO_PUBLISH_PRICES !== 'true') {
+        AND.push(OTHER_INVENTORY_SOURCES);
+      }
+    }
+    const take = Math.max(1, Math.min(c.limit ?? 50, 100));
+    const [total, rows] = await Promise.all([
+      this.prisma.vehicle.count({ where: { AND } }),
+      this.prisma.vehicle.findMany({
+        where: { AND, ...(c.cursor ? { id: { gt: c.cursor } } : {}) },
+        orderBy: { id: 'asc' },
+        take: take + 1,
+      }),
+    ]);
+    const page = rows.slice(0, take);
+    return {
+      total,
+      items: page.map(InventoryEngine.toCard),
+      nextCursor: rows.length > take ? page[page.length - 1].id : null,
+    };
+  }
+
+  private staffSearchClauses(
+    c: StaffInventoryFilters,
+    includeUnassigned = false,
+  ) {
     const AND: Prisma.VehicleWhereInput[] = [
       { tenantId: c.tenantId },
       InventoryEngine.liveOnly(),
     ];
-    if (c.locationId)
-      AND.push({ OR: [{ locationId: c.locationId }, { locationId: null }] });
+    if (c.locationId) {
+      AND.push(
+        includeUnassigned
+          ? { OR: [{ locationId: c.locationId }, { locationId: null }] }
+          : { locationId: c.locationId },
+      );
+    }
     const make = c.make?.trim();
     if (make) AND.push({ make: { contains: make, mode: 'insensitive' } });
     const model = c.model?.trim();
@@ -367,11 +474,6 @@ export class InventoryEngine {
       });
     }
 
-    const rows = await this.prisma.vehicle.findMany({
-      where: { AND },
-      orderBy: [{ lastSeenAt: 'desc' }, { createdAt: 'desc' }],
-      take: Math.min(c.limit ?? 50, 100),
-    });
-    return rows.map(InventoryEngine.toCard);
+    return AND;
   }
 }
