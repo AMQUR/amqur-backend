@@ -22,106 +22,164 @@ export async function feedStatusForStore(
 ) {
   const loc = await prisma.location.findFirst({
     where: { id: locationId, tenantId },
-    select: {
-      slug: true,
-      inventoryFreshnessHours: true,
-      tenant: { select: { slug: true } },
-    },
+    select: { slug: true, tenant: { select: { slug: true } } },
   });
-  if (!loc)
-    return {
-      feeds: [],
-      syncEnabled: false,
-      sftpEnabled: false,
-      sftpCredentials: false,
-      pricesPublished: false,
-    };
-  const syncEnabled = process.env.INVENTORY_SYNC_ENABLED === 'true';
-  const sftpEnabled = process.env.AMQUR_VAUTO_SFTP_ENABLED === 'true';
-  const sftpCredentials = [
-    'AMQUR_VAUTO_SFTP_HOST',
-    'AMQUR_VAUTO_SFTP_USER',
-    'AMQUR_VAUTO_SFTP_PASSWORD',
-    'AMQUR_VAUTO_SFTP_HOST_FINGERPRINT',
-  ].every((k) => !!process.env[k]);
-  const pricesPublished = process.env.AMQUR_VAUTO_PUBLISH_PRICES === 'true';
+  // These three values describe the request process, for existing API clients.
+  // Feed health itself comes from worker receipts written to the shared database.
+  const requestService = {
+    syncEnabled: process.env.INVENTORY_SYNC_ENABLED === 'true',
+    sftpEnabled: process.env.AMQUR_VAUTO_SFTP_ENABLED === 'true',
+    sftpCredentials: [
+      'AMQUR_VAUTO_SFTP_HOST',
+      'AMQUR_VAUTO_SFTP_USER',
+      'AMQUR_VAUTO_SFTP_PASSWORD',
+      'AMQUR_VAUTO_SFTP_HOST_FINGERPRINT',
+    ].every((key) => Boolean(process.env[key]?.trim())),
+    configurationScope: 'request_service',
+  };
+  if (!loc) return { ...requestService, feeds: [], pricesPublished: false };
+  const configuredAge = Number(process.env.AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES);
+  const freshnessPolicyMinutes =
+    Number.isFinite(configuredAge) && configuredAge > 0 ? configuredAge : null;
   const expected = DIAL_DIFFERENCE_FEED_SOURCES.filter(
     (f) => f.tenantSlug === loc.tenant.slug && f.locationSlug === loc.slug,
   );
-  const feeds: Array<{
-    feedSourceKey: string;
-    name: string;
-    condition: string;
-    state: FeedState;
-    lastRunAt: Date | null;
-    lastSuccessAt: Date | null;
-    vehiclesAvailable: number;
-    missingDependency: string[];
-  }> = [];
-  for (const f of expected) {
-    const [lastRun, lastOk, vehicles] = await Promise.all([
-      prisma.inventoryImportRun.findFirst({
-        where: { tenantId, feedSourceKey: f.feedSourceKey },
-        orderBy: { startedAt: 'desc' },
-        select: {
-          status: true,
-          startedAt: true,
-          errorMessage: true,
-          validCount: true,
-        },
-      }),
-      prisma.inventoryImportRun.findFirst({
-        where: {
-          tenantId,
-          feedSourceKey: f.feedSourceKey,
-          status: 'SUCCEEDED',
-        },
-        orderBy: { startedAt: 'desc' },
-        select: { startedAt: true, validCount: true },
-      }),
-      prisma.vehicle.count({
-        where: {
-          tenantId,
-          locationId,
-          feedSourceKey: f.feedSourceKey,
-          status: { in: ['AVAILABLE', 'IN_TRANSIT'] },
-        },
-      }),
-    ]);
-    const ageH = lastOk
-      ? (now.getTime() - lastOk.startedAt.getTime()) / 3_600_000
-      : null;
-    const state: FeedState = !lastRun
-      ? 'NOT_ARRIVING'
-      : lastOk && ageH !== null && ageH <= loc.inventoryFreshnessHours
-        ? 'ARRIVING'
-        : lastOk
+  const feeds = await Promise.all(
+    expected.map(async (feed) => {
+      const where = { tenantId, locationId, feedSourceKey: feed.feedSourceKey };
+      const [
+        latest,
+        exportReceipt,
+        download,
+        validation,
+        lastImport,
+        vehicles,
+      ] = await Promise.all([
+        prisma.inventoryImportRun.findFirst({
+          where,
+          orderBy: { startedAt: 'desc' },
+        }),
+        prisma.inventoryImportRun.findFirst({
+          where: { ...where, sourceModifiedAt: { not: null } },
+          orderBy: { sourceModifiedAt: 'desc' },
+          select: { sourceModifiedAt: true },
+        }),
+        prisma.inventoryImportRun.findFirst({
+          where: { ...where, downloadedAt: { not: null } },
+          orderBy: { downloadedAt: 'desc' },
+          select: { downloadedAt: true },
+        }),
+        prisma.inventoryImportRun.findFirst({
+          where: { ...where, validatedAt: { not: null } },
+          orderBy: { validatedAt: 'desc' },
+          select: {
+            validatedAt: true,
+            recordCount: true,
+            validCount: true,
+            rejectedCount: true,
+          },
+        }),
+        prisma.inventoryImportRun.findFirst({
+          where: {
+            ...where,
+            status: 'SUCCEEDED',
+            OR: [
+              { errorMessage: null },
+              { errorMessage: { not: 'duplicate_checksum_skipped' } },
+            ],
+          },
+          orderBy: { completedAt: 'desc' },
+          select: { startedAt: true, completedAt: true },
+        }),
+        prisma.vehicle.groupBy({
+          by: ['status'],
+          where,
+          _count: { _all: true },
+        }),
+      ]);
+      const latestExportAt = exportReceipt?.sourceModifiedAt ?? null;
+      const currentInventoryCount = vehicles.reduce(
+        (count, group) => count + group._count._all,
+        0,
+      );
+      const vehiclesAvailable = vehicles
+        .filter(
+          (group) =>
+            group.status === 'AVAILABLE' || group.status === 'IN_TRANSIT',
+        )
+        .reduce((count, group) => count + group._count._all, 0);
+      const freshness =
+        latestExportAt === null || freshnessPolicyMinutes === null
+          ? 'unknown'
+          : now.getTime() - latestExportAt.getTime() >
+              freshnessPolicyMinutes * 60_000
+            ? 'stale'
+            : 'fresh';
+      const failed =
+        latest?.status === 'FAILED' || latest?.status === 'REJECTED_ANOMALY';
+      const state: FeedState = !latest
+        ? 'NOT_ARRIVING'
+        : freshness === 'stale'
           ? 'STALE'
-          : 'FAILING';
-    const missing: string[] = [];
-    if (!syncEnabled)
-      missing.push('INVENTORY_SYNC_ENABLED is off on the API and worker');
-    if (!sftpEnabled) missing.push('AMQUR_VAUTO_SFTP_ENABLED is off');
-    if (!sftpCredentials)
-      missing.push(
-        'read-only SFTP credentials for amqur_inventory_reader (host, user, password, host fingerprint) are not configured',
-      );
-    if (lastRun && state === 'FAILING')
-      missing.push(
-        `last run failed: ${(lastRun.errorMessage ?? 'no detail').slice(0, 200)}`,
-      );
-    feeds.push({
-      feedSourceKey: f.feedSourceKey,
-      name: f.displayName,
-      condition: f.condition,
-      state,
-      lastRunAt: lastRun?.startedAt ?? null,
-      lastSuccessAt: lastOk?.startedAt ?? null,
-      vehiclesAvailable: vehicles,
-      missingDependency: state === 'ARRIVING' ? [] : missing,
-    });
-  }
-  return { feeds, syncEnabled, sftpEnabled, sftpCredentials, pricesPublished };
+          : failed
+            ? 'FAILING'
+            : lastImport
+              ? 'ARRIVING'
+              : 'NOT_ARRIVING';
+      const lastError = failed
+        ? (latest.errorMessage ?? latest.status).slice(0, 200)
+        : null;
+      const connected =
+        latest?.sourceModifiedAt ||
+        latest?.downloadedAt ||
+        latest?.errorMessage === 'no_export_file'
+          ? true
+          : lastError &&
+              /^sftp_(host_key_mismatch|auth_failed|transport_failed)$/.test(
+                lastError,
+              )
+            ? false
+            : null;
+      return {
+        feedSourceKey: feed.feedSourceKey,
+        name: feed.displayName,
+        condition: feed.condition,
+        state,
+        connected,
+        latestExportAt,
+        lastDownloadAt: download?.downloadedAt ?? null,
+        lastValidationAt: validation?.validatedAt ?? null,
+        lastRunAt: latest?.startedAt ?? null,
+        lastSuccessAt: lastImport?.completedAt ?? null,
+        importDurationMs: lastImport?.completedAt
+          ? lastImport.completedAt.getTime() - lastImport.startedAt.getTime()
+          : null,
+        rowCount: validation?.recordCount ?? null,
+        validRowCount: validation?.validCount ?? null,
+        invalidRowCount: validation?.rejectedCount ?? null,
+        currentInventoryCount,
+        vehiclesAvailable,
+        freshness,
+        lastError,
+        missingDependency: !latest
+          ? ['No import receipt from the vAuto worker']
+          : lastError
+            ? [lastError]
+            : [],
+      };
+    }),
+  );
+  const pricesPublished =
+    (await prisma.vehicle.count({
+      where: {
+        tenantId,
+        locationId,
+        feedSourceKey: { in: expected.map((f) => f.feedSourceKey) },
+        status: { in: ['AVAILABLE', 'IN_TRANSIT'] },
+        price: { not: null },
+      },
+    })) > 0;
+  return { ...requestService, feeds, freshnessPolicyMinutes, pricesPublished };
 }
 
 /**
@@ -162,7 +220,7 @@ export async function inventoryChanges(
       where: {
         tenantId,
         locationId,
-        status: { in: ['MISSING', 'PENDING_RECONCILIATION'] },
+        status: 'MISSING',
         updatedAt: { gte: since },
       },
       select: sel,

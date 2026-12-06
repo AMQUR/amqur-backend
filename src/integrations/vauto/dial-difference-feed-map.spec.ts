@@ -2,6 +2,7 @@ import {
   assertAllowedRemotePath,
   DIAL_DIFFERENCE_FEED_SOURCES,
   feedSourceByKey,
+  selectDialDifferenceSources,
 } from './dial-difference-feed-map';
 
 describe('Dial Difference feed map', () => {
@@ -18,6 +19,23 @@ describe('Dial Difference feed map', () => {
     expect(feedSourceByKey('jeep_north/new')?.tenantSlug).not.toBe(
       feedSourceByKey('cdjr_south/used')?.tenantSlug,
     );
+  });
+
+  it('requires explicit production scope and cannot widen it during retries', () => {
+    expect(() =>
+      selectDialDifferenceSources(undefined, undefined, true),
+    ).toThrow('vauto_source_scope_required');
+    expect(() =>
+      selectDialDifferenceSources('chevy/new,*', undefined, true),
+    ).toThrow('vauto_source_scope_invalid');
+    expect(
+      selectDialDifferenceSources(
+        'jeep_north/new, jeep_north/used',
+        ['jeep_north/used', 'cdjr_south/used'],
+        true,
+      ).map((s) => s.feedSourceKey),
+    ).toEqual(['jeep_north/used']);
+    expect(selectDialDifferenceSources(undefined, [], false)).toEqual([]);
   });
 
   it('allowlists only the ten directories and rejects traversal', () => {

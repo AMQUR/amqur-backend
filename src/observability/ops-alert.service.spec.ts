@@ -34,6 +34,31 @@ describe('OpsAlertService', () => {
     );
   });
 
+  it('rejects insecure endpoints and only delivers a repeated vAuto incident once', async () => {
+    let url = 'http://external.example.invalid/ops';
+    const svc = new OpsAlertService(
+      {
+        get: (k: string) => (k === 'OPS_ALERT_WEBHOOK_URL' ? url : ''),
+      } as never,
+      metrics as never,
+    );
+    const alert = {
+      code: 'inventory.sftp.auth_failed',
+      severity: 'critical' as const,
+      summary: 'auth failure',
+    };
+    expect(await svc.notify(alert)).toMatchObject({
+      reason: 'OPS_ALERT_WEBHOOK_URL_invalid',
+    });
+    url = 'https://external.example.invalid/ops';
+    (axios.post as jest.Mock).mockResolvedValue({ status: 204 });
+    expect(await svc.notify(alert)).toEqual({ delivered: true });
+    expect(await svc.notify(alert)).toMatchObject({
+      reason: 'duplicate_suppressed',
+    });
+    expect(axios.post).toHaveBeenCalledTimes(1);
+  });
+
   it('posts sanitized payload when webhook configured', async () => {
     (axios.post as jest.Mock).mockResolvedValue({ status: 204 });
     const svc = new OpsAlertService(
