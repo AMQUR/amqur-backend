@@ -1,4 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { handoffReceiver } from '../../escalations/handoff-receiver';
+import {
+  CONTACT_OFFER_REASON,
+  offersTeamContact,
+} from '../conversation/reply-guard';
 import { LlmRouterService } from '../../ai/llm-router.service';
 import { MetricsService } from '../../observability/metrics.service';
 import { redactCreditSensitive } from '../../common/security/sensitive-data';
@@ -108,6 +113,11 @@ export class ConversationComposerService {
       'SERVER DRAFT is a correct, safe answer built from the tools. Keep its facts and its caveats ("estimate", "request", "preview", "in transit", "demo", "not confirmed") whenever you mention the related thing. Prefer shortening the draft over expanding it. You may replace its follow-up with ONE better question.',
       'A TOOL FACT that starts with STORE IDENTITY is verified: when the customer asks which store, location or dealership this is, answer from it — even if SERVER DRAFT says the location cannot be confirmed. Never present another store in the group as this one.',
       'Never say anything is confirmed, booked, approved, reserved, on hold or that someone was notified unless SERVER DRAFT says so.',
+      ...(handoffReceiver()
+        ? []
+        : [
+            'Nobody on staff receives requests from this chat yet: never offer to have someone reach out, call, text or follow up. To reach a person, point to the store phone.',
+          ]),
       "General automotive knowledge (what AWD means, how leasing works, winter driving tips) is fine — present it as general, not as this store's offer.",
       "LIVE information (weather, scores, news, today's events) is allowed ONLY from the LIVE section. If LIVE says none is available, say you can't check that live right now; never invent a current score, result or forecast. Do not force weather/sports banter onto a dealership question.",
       style?.oneQuestion === false
@@ -208,9 +218,11 @@ export class ConversationComposerService {
         liveText: input.live,
       });
       // Grounding first; then length, so a correct but rambling reply is shortened, not kept.
-      const v: { ok: true } | { ok: false; reasons: string[] } =
-        checked.ok &&
-        tooLong(text, input.draft, input.message, input.styleHints?.brevity)
+      const offersContact = !handoffReceiver() && offersTeamContact(text);
+      const v: { ok: true } | { ok: false; reasons: string[] } = offersContact
+        ? { ok: false, reasons: [CONTACT_OFFER_REASON] }
+        : checked.ok &&
+            tooLong(text, input.draft, input.message, input.styleHints?.brevity)
           ? {
               ok: false,
               reasons: [

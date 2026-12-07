@@ -105,6 +105,98 @@ describe('human handoff follows the real receiver', () => {
     expect(received).toHaveLength(0);
   });
 
+  it('no receiver: a "yes" to an earlier reach-out offer logs nothing and points to the store', async () => {
+    // Production 2026-12-07: a model-written "want the parts team to reach out?" was taken as
+    // a handoff offer; the "yes" then wrote an escalation that nobody receives.
+    const c = chat();
+    await c.say('do you carry a lower control arm for a 2019 Ram 1500?');
+    const conv = await ctx.prisma.conversation.findFirstOrThrow({
+      where: { tenantId: d.tenantId, externalKey: c.cid() },
+      select: { id: true, state: true },
+    });
+    const state = (conv.state ?? {}) as Record<string, unknown>;
+    await ctx.prisma.conversation.update({
+      where: { id: conv.id },
+      data: {
+        state: {
+          ...state,
+          lastOffer: {
+            kind: 'handoff',
+            text: 'Want me to have the parts team reach out?',
+            department: 'parts',
+            turn: state.turnCount ?? 0,
+          },
+        },
+      },
+    });
+    const r = await c.say('yes');
+    expect(r.reply).not.toMatch(
+      /logged this for the team|saved your|will (call|reach|contact)/i,
+    );
+    expect(r.reply).toMatch(/can.t reach the team from this chat yet/i);
+    expect(r.cards.some((k) => k.kind === 'handoff')).toBe(false);
+    expect(await escalationsFor(c.cid())).toHaveLength(0);
+    expect(received).toHaveLength(0);
+  });
+
+  it('no receiver and no store directory: a "yes" still logs nothing and says so plainly', async () => {
+    const other = await seedDemoDealer(
+      ctx.app,
+      ctx.prisma,
+      'demo-no-directory',
+      {
+        flags: { leadCapture: false, appointments: false, handoff: true },
+      },
+    );
+    const tk = await api()
+      .post('/api/public/widget-token')
+      .set('Origin', SIM_ORIGIN)
+      .send({ tenantSlug: other.slug, locationSlug: 'main' });
+    const otherToken = unwrap<{ token: string }>(tk.body).token;
+    let cid: string | undefined;
+    const say = async (message: string) => {
+      const r = await api()
+        .post('/api/chat')
+        .set('Authorization', `Bearer ${otherToken}`)
+        .set('Origin', SIM_ORIGIN)
+        .send({ message, conversationId: cid });
+      expect(r.status).toBe(201);
+      const b = unwrap<Body>(r.body);
+      cid = b.conversationId;
+      return b;
+    };
+    await say('do you have floor mats for a 2021 sedan?');
+    const conv = await ctx.prisma.conversation.findFirstOrThrow({
+      where: { tenantId: other.tenantId, externalKey: cid },
+      select: { id: true, state: true },
+    });
+    const state = (conv.state ?? {}) as Record<string, unknown>;
+    await ctx.prisma.conversation.update({
+      where: { id: conv.id },
+      data: {
+        state: {
+          ...state,
+          lastOffer: {
+            kind: 'handoff',
+            text: 'Want me to have someone from the team reach out?',
+            turn: state.turnCount ?? 0,
+          },
+        },
+      },
+    });
+    const r = await say('yes');
+    expect(r.reply).toMatch(/can.t reach the team from this chat yet/i);
+    expect(r.reply).not.toMatch(
+      /logged this for the team|will (call|reach|contact)/i,
+    );
+    expect(r.cards.some((k) => k.kind === 'handoff')).toBe(false);
+    const rows = await ctx.prisma.escalation.findMany({
+      where: { tenantId: other.tenantId },
+    });
+    expect(rows).toHaveLength(0);
+    expect(received).toHaveLength(0);
+  });
+
   it('with a receiver: one escalation, delivered once, reply says sent but not picked up', async () => {
     process.env.CRM_WEBHOOK_URL = `http://127.0.0.1:${(hook.address() as AddressInfo).port}/handoff`;
     const c = chat();
