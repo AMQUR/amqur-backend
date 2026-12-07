@@ -78,6 +78,16 @@ export function offersTeamContact(text: string): boolean {
 export const CONTACT_OFFER_REASON =
   'offered to have someone contact the customer, but nobody receives requests from this chat; point to the store phone instead';
 
+/**
+ * Sample finance figures the customer did not give ("for example, $24,000 at 7% for 60
+ * months"). A made-up price, rate or term reads like an offer, so it is never sent.
+ */
+const EXAMPLE_FINANCE =
+  /\b(?:for example|for instance|e\.g\.|such as|something like|por ejemplo)(?!\w)[^.?!]{0,80}?(?:\d+(?:\.\d+)?\s?%|\$\s?\d[\d,]*(?:\.\d+)?\s*(?:at|a|al|over|for|por)\s+\d|\b\d{2,3}\s*(?:months|mo\b|meses))/i;
+
+export const EXAMPLE_FINANCE_REASON =
+  'gave sample finance figures (price, rate or term) the customer did not provide; ask for the inputs without example numbers';
+
 const SECRET =
   /\bsk-ant-[A-Za-z0-9_-]{8,}|\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}|\bAKIA[A-Z0-9]{12,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/;
 
@@ -96,6 +106,8 @@ export function checkConversationReply(
   const reasons = new Set<string>();
   if (opts.teamReachable === false && offersTeamContact(reply))
     reasons.add(CONTACT_OFFER_REASON);
+  if (EXAMPLE_FINANCE.test(reply.replace(/```[\s\S]*?```/g, ' ')))
+    reasons.add(EXAMPLE_FINANCE_REASON);
   if (SECRET.test(reply)) reasons.add('contained a credential-shaped string');
   for (const s of sentences(reply)) {
     // Quoted examples of what a customer or scammer might say are not claims.
