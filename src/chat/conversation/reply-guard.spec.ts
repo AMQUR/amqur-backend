@@ -68,3 +68,27 @@ describe('offersTeamContact / teamReachable', () => {
     expect(offersTeamContact(text)).toBe(false);
   });
 });
+
+describe('sample finance figures', () => {
+  const { checkConversationReply } =
+    jest.requireActual<typeof import('./reply-guard')>('./reply-guard');
+
+  it.each([
+    'What price, rate and term should I use? For example, "$24,000 at 7% for 60 months."',
+    'Share the numbers, e.g. $30,000 over 72 months.',
+    'Rates for something like 6.9% are common.',
+    '¿Qué precio, tasa y plazo uso? Por ejemplo, $24,000 al 7% por 60 meses.',
+  ])('rejects made-up example figures: %s', (text) => {
+    const v = checkConversationReply(text);
+    expect(v.ok).toBe(false);
+  });
+
+  it.each([
+    'With $3,000 down, the payment depends on the price, APR and loan term. What numbers should I use?',
+    'At the 6.9% APR and 60 months you gave, the estimate is about $480 a month — an estimate, not an offer.',
+    'For example, the Rogue has more cargo room than the Kicks.',
+    '¿Qué precio, tasa y plazo quiere que use?',
+  ])('allows: %s', (text) => {
+    expect(checkConversationReply(text).ok).toBe(true);
+  });
+});
