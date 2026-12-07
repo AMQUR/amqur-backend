@@ -2197,6 +2197,12 @@ export class ChatOrchestrator {
     priority: number,
     offer?: OfferKind,
   ) {
+    // Never offer to have someone reach out when nothing would deliver the request.
+    if (
+      (key === 'confirm_handoff' || offer === 'handoff') &&
+      !handoffReceiver()
+    )
+      return;
     t.questions.push({ key, text, priority, ...(offer ? { offer } : {}) });
   }
 
@@ -2613,6 +2619,35 @@ export class ChatOrchestrator {
 
   private async handleHandoff(t: Turn, why: 'complaint' | 'request') {
     if (await this.capBlocked(t, 'handoff')) return;
+    // Same rule as the direct "talk to a person" path: with no receiver, a request for a person
+    // (including a "yes" to an earlier offer) must not be logged into a queue nobody watches.
+    // Complaints keep their record for audit; their wording is already honest.
+    if (why === 'request' && !handoffReceiver()) {
+      const stores = await this.storesWhenStaffUnreachable(t);
+      if (stores) {
+        this.metrics.increment('chat.handoff_no_receiver');
+        void this.analytics.trackEvent(
+          t.tenantId,
+          t.locationId,
+          'handoff_blocked_no_receiver',
+          {},
+          t.s.externalKey,
+        );
+        this.showStoreContactCards(
+          t,
+          stores,
+          t.st.department === 'service' ? 'service' : 'visit',
+        );
+        t.narration.push(
+          tr(
+            t.lang,
+            'I can’t reach the team from this chat yet — calling the store is fastest. The number’s below.',
+            'Todavía no puedo comunicarme con el equipo desde este chat; lo más rápido es llamar a la agencia. El número está abajo.',
+          ),
+        );
+        return;
+      }
+    }
     if (why === 'request' && (await this.cap(t, 'leadCapture')).allowed)
       this.wantSpecialist(
         t,
@@ -9497,7 +9532,10 @@ export class ChatOrchestrator {
         .reverse()
         .find((x) => /\?\s*$/.test(x));
       if (asked) {
-        const kind = offerFor({ key: 'none', text: asked, priority: 9 });
+        const inferred = offerFor({ key: 'none', text: asked, priority: 9 });
+        // A model-written "want someone to reach out?" is not an offer we can keep with no receiver.
+        const kind =
+          inferred === 'handoff' && !handoffReceiver() ? 'other' : inferred;
         if (kind !== 'other' || !st.lastOffer)
           st.lastOffer = {
             kind,

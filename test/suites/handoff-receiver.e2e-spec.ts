@@ -105,6 +105,40 @@ describe('human handoff follows the real receiver', () => {
     expect(received).toHaveLength(0);
   });
 
+  it('no receiver: a "yes" to an earlier reach-out offer logs nothing and points to the store', async () => {
+    // Production 2026-12-07: a model-written "want the parts team to reach out?" was taken as
+    // a handoff offer; the "yes" then wrote an escalation that nobody receives.
+    const c = chat();
+    await c.say('do you carry a lower control arm for a 2019 Ram 1500?');
+    const conv = await ctx.prisma.conversation.findFirstOrThrow({
+      where: { tenantId: d.tenantId, externalKey: c.cid() },
+      select: { id: true, state: true },
+    });
+    const state = (conv.state ?? {}) as Record<string, unknown>;
+    await ctx.prisma.conversation.update({
+      where: { id: conv.id },
+      data: {
+        state: {
+          ...state,
+          lastOffer: {
+            kind: 'handoff',
+            text: 'Want me to have the parts team reach out?',
+            department: 'parts',
+            turn: state.turnCount ?? 0,
+          },
+        },
+      },
+    });
+    const r = await c.say('yes');
+    expect(r.reply).not.toMatch(
+      /logged this for the team|saved your|will (call|reach|contact)/i,
+    );
+    expect(r.reply).toMatch(/can.t reach the team from this chat yet/i);
+    expect(r.cards.some((k) => k.kind === 'handoff')).toBe(false);
+    expect(await escalationsFor(c.cid())).toHaveLength(0);
+    expect(received).toHaveLength(0);
+  });
+
   it('with a receiver: one escalation, delivered once, reply says sent but not picked up', async () => {
     process.env.CRM_WEBHOOK_URL = `http://127.0.0.1:${(hook.address() as AddressInfo).port}/handoff`;
     const c = chat();
