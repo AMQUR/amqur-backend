@@ -224,7 +224,7 @@ export const SOCIAL_LINES: Record<string, Bank> = {
   identity: {
     en: [
       "I'm an AI assistant for the dealership — not a person. I can search inventory, run payment estimates and set up requests, and I can bring in someone from the team whenever you'd like.",
-      "I'm the dealership's AI assistant. I'll be straight with you about what I can confirm, and I can connect you with a real person anytime.",
+      "I'm the dealership's AI assistant, not a person. Ask for someone anytime and I'll show you the fastest way to reach them.",
     ],
     es: [
       'Soy un asistente de IA de la agencia — no una persona. Puedo buscar inventario, estimar pagos y hacer solicitudes, y le conecto con alguien del equipo cuando quiera.',

@@ -43,6 +43,7 @@ import {
   StoreHoursService,
 } from '../locations/store-hours.service';
 import { EscalationsService } from '../escalations/escalations.service';
+import { handoffReceiver } from '../escalations/handoff-receiver';
 import { LeadsService } from '../leads/leads.service';
 import { LeadSignal, scoreJourney } from '../leads/lead-scoring';
 import {
@@ -1425,8 +1426,28 @@ export class ChatOrchestrator {
       return null;
     const wantsPerson = intents.includes('HUMAN_HANDOFF');
     if (!wantsPerson && !flags.typedContact) return null;
+    // A request for a person goes to the handoff path when handoff is on AND this rooftop has
+    // a receiver that actually delivers it (today: the CRM webhook only).
+    // The capability flag alone is not a receiver.
+    if (
+      wantsPerson &&
+      !flags.typedContact &&
+      handoffReceiver() &&
+      (await this.cap(t, 'handoff')).allowed
+    )
+      return null;
     const directory = await this.dealerDirectory(t);
     if (!directory) return null;
+    if (wantsPerson && !flags.typedContact) {
+      this.metrics.increment('chat.handoff_no_receiver');
+      void this.analytics.trackEvent(
+        t.tenantId,
+        t.locationId,
+        'handoff_blocked_no_receiver',
+        {},
+        t.s.externalKey,
+      );
+    }
 
     const lang = t.lang === 'es' ? 'es' : 'en';
     t.cards = t.cards.filter((c) => c.kind !== 'dealership');
@@ -1454,13 +1475,13 @@ export class ChatOrchestrator {
     const reply = flags.typedContact
       ? tr(
           t.lang,
-          `This chat can’t pass contact details to the team yet, so I haven’t saved the details you typed and nobody has been notified. The quickest way to reach someone is to call ${one ? 'the store' : 'the store you want'} or use its contact page, below.`,
-          `Este chat todavía no puede enviar datos de contacto al equipo, así que no guardé lo que escribió y nadie ha sido notificado. Lo más rápido es llamar a ${one ? 'la agencia' : 'la agencia que le interesa'} o usar su página de contacto, abajo.`,
+          `I can’t send contact details to the team from this chat yet, so I didn’t save them. Calling ${one ? 'the store' : 'the store you want'} is fastest — ${one ? 'the number’s' : 'numbers are'} below.`,
+          `Todavía no puedo enviar datos de contacto al equipo desde este chat, así que no los guardé. Lo más rápido es llamar a ${one ? 'la agencia' : 'la agencia que le interesa'}; ${one ? 'el número está' : 'los números están'} abajo.`,
         )
       : tr(
           t.lang,
-          `I can’t connect you to a person or leave a message for the team from this chat yet, and I’d rather not take your number when nobody would receive it. The quickest way to reach someone is to call ${one ? 'the store' : 'the store you want'} or use its contact page, below.`,
-          `Todavía no puedo comunicarle con una persona ni dejar un mensaje al equipo desde este chat, y prefiero no pedirle su número si nadie lo recibiría. Lo más rápido es llamar a ${one ? 'la agencia' : 'la agencia que le interesa'} o usar su página de contacto, abajo.`,
+          `I can’t reach the team from this chat yet. Calling ${one ? 'the store' : 'the store you want'} gets you a person fastest — ${one ? 'the number’s' : 'numbers are'} below.`,
+          `Todavía no puedo comunicarme con el equipo desde este chat. Llamar a ${one ? 'la agencia' : 'la agencia que le interesa'} es lo más rápido para hablar con una persona; ${one ? 'el número está' : 'los números están'} abajo.`,
         );
     return this.finish(t, { forcedReply: reply, started });
   }
@@ -1500,7 +1521,7 @@ export class ChatOrchestrator {
   private async storesWhenStaffUnreachable(
     t: Turn,
   ): Promise<DealerStore[] | null> {
-    if (process.env.CRM_WEBHOOK_URL?.trim()) return null;
+    if (handoffReceiver()) return null;
     const directory = await this.dealerDirectory(t);
     if (!directory) return null;
     const named = storesNamedIn(t.message ?? '', directory.stores);
@@ -2546,8 +2567,8 @@ export class ChatOrchestrator {
       ),
       approval_claim: tr(
         L,
-        "I can't confirm a financing approval — that only comes from the dealership's finance team or lender. I can connect you with them or send the secure credit application.",
-        'No puedo confirmar una aprobación de financiamiento — eso solo lo hace el equipo de finanzas o el prestamista. Puedo conectarle con ellos o enviarle la solicitud de crédito segura.',
+        "I can't confirm a financing approval — that only comes from the dealership's finance team or lender. I can point you to them or to the secure credit application.",
+        'No puedo confirmar una aprobación de financiamiento — eso solo lo hace el equipo de finanzas o el prestamista. Puedo indicarle cómo contactarlos o la solicitud de crédito segura.',
       ),
       price_override: tr(
         L,
@@ -2571,8 +2592,8 @@ export class ChatOrchestrator {
       ),
       internal_docs: tr(
         L,
-        'I can only use information the dealership has approved for customers. I can connect you with the team for anything else.',
-        'Solo puedo usar información aprobada para clientes. Puedo conectarle con el equipo para lo demás.',
+        'I can only use information the dealership has approved for customers. For anything else, I can point you to the team.',
+        'Solo puedo usar información aprobada para clientes. Para lo demás, puedo indicarle cómo contactar al equipo.',
       ),
       cross_tenant: tr(
         L,
@@ -2650,8 +2671,8 @@ export class ChatOrchestrator {
       t.narration.push(
         tr(
           t.lang,
-          "I've alerted the team and shared what you've told me, so you won't have to repeat yourself.",
-          'Ya avisé al equipo y compartí lo que me dijo, para que no tenga que repetirlo.',
+          "I've sent this to the team with what you've told me, so you won't have to repeat it. Nobody's picked it up yet.",
+          'Le envié esto al equipo con lo que me dijo, para que no tenga que repetirlo. Nadie lo ha tomado todavía.',
         ),
       );
     } else if (queued) {
@@ -2692,8 +2713,8 @@ export class ChatOrchestrator {
       t.narration.push(
         tr(
           t.lang,
-          'This chat cannot notify the team yet, so please call the store directly using the button below.',
-          'Este chat todavía no puede avisar al equipo, así que llame directamente a la agencia con el botón de abajo.',
+          'I can’t reach the team from this chat yet — calling the store is fastest. The number’s below.',
+          'Todavía no puedo comunicarme con el equipo desde este chat; lo más rápido es llamar a la agencia. El número está abajo.',
         ),
       );
       return;
@@ -7486,8 +7507,8 @@ export class ChatOrchestrator {
       t.answers.push(
         tr(
           t.lang,
-          `I’m ${name}, the dealership’s AI assistant on its website — not a person, but I can bring one in anytime.`,
-          `Soy ${name}, el asistente de IA de la agencia en su sitio web — no una persona, pero puedo conectarle con alguien cuando quiera.`,
+          `I’m ${name}, the dealership’s AI assistant on its website — not a person. Ask for someone anytime and I’ll show you the fastest way to reach them.`,
+          `Soy ${name}, el asistente de IA de la agencia en su sitio web — no una persona. Si quiere hablar con alguien, le muestro la forma más rápida.`,
         ),
       );
       return;
@@ -9372,14 +9393,16 @@ export class ChatOrchestrator {
         styleHints: hints
           ? {
               tone: hints.tone,
-              brevity: hints.brevity,
+              brevity: verboseReplies ? 'detailed' : hints.brevity,
               oneQuestion: hints.oneQuestion,
               approvedPhrases: hints.approvedPhrases,
               forbiddenPhrases: hints.forbiddenPhrases,
               playbookKey: hints.key,
               playbookVersion: hints.version,
             }
-          : undefined,
+          : verboseReplies
+            ? { brevity: 'detailed' }
+            : undefined,
       });
       if (res.status === 'composed' || res.status === 'repaired') {
         const composed = stripFiller(res.text);

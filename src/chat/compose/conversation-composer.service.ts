@@ -4,7 +4,28 @@ import { MetricsService } from '../../observability/metrics.service';
 import { redactCreditSensitive } from '../../common/security/sensitive-data';
 import { validateComposedReply } from './reply-validator';
 
-export const COMPOSE_PROMPT_VERSION = 'compose-v2-2026-10-short';
+export const COMPOSE_PROMPT_VERSION = 'compose-v3-2026-12-06-brief';
+
+const words = (x: string) => x.trim().split(/\s+/).filter(Boolean).length;
+/** The customer asked for more than a quick answer. */
+export const asksForDetail = (msg: string) =>
+  /\b(explain|in detail|details?|tell me more|more info|compare|comparison|difference|differences|list|breakdown|break it down|step by step|walk me through|why)\b|\b(expl[ií](?:ca|que|queme|came)|detalles?|compar[ae]|diferencias?|lista|por ?qu[eé]|m[aá]s informaci[oó]n|d[ií]game m[aá]s|dime m[aá]s|paso a paso)/i.test(
+    msg,
+  );
+/**
+ * A composed reply much longer than the draft it rewrites, on a question that did not ask for
+ * detail, is the wall of text customers reported: send it back to be shortened.
+ */
+export function tooLong(
+  reply: string,
+  draft: string,
+  message: string,
+  brevity?: string,
+): boolean {
+  if (brevity === 'detailed' || asksForDetail(message)) return false;
+  const limit = Math.max(60, Math.round(words(draft) * 1.15));
+  return words(reply) > limit;
+}
 
 export type ComposeInput = {
   message: string;
@@ -174,7 +195,7 @@ export class ConversationComposerService {
         .replace(/__([^_]+)__/g, '$1')
         .replace(/^#{1,6}\s+/gm, '')
         .trim();
-      const v = validateComposedReply({
+      const checked = validateComposedReply({
         reply: text,
         draft: input.draft,
         facts: [...input.facts, ...input.cards, ...input.memory],
@@ -186,6 +207,17 @@ export class ConversationComposerService {
         ],
         liveText: input.live,
       });
+      // Grounding first; then length, so a correct but rambling reply is shortened, not kept.
+      const v: { ok: true } | { ok: false; reasons: string[] } =
+        checked.ok &&
+        tooLong(text, input.draft, input.message, input.styleHints?.brevity)
+          ? {
+              ok: false,
+              reasons: [
+                'too_long: say it in fewer words, but keep every price, tax/fee, estimate, credit-approval and status caveat from SERVER DRAFT',
+              ],
+            }
+          : checked;
       if (v.ok) {
         this.metrics.increment(
           attempt === 1 ? 'chat.compose.ok' : 'chat.compose.repaired',
@@ -196,7 +228,11 @@ export class ConversationComposerService {
           attempts: attempt,
         };
       }
-      this.metrics.increment('chat.compose.rejected');
+      this.metrics.increment(
+        v.reasons[0]?.startsWith('too_long')
+          ? 'chat.compose.too_long'
+          : 'chat.compose.rejected',
+      );
       this.logger.warn(`composed reply rejected: ${v.reasons.join(',')}`);
       feedback = v.reasons;
     }
