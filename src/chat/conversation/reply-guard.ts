@@ -46,6 +46,38 @@ ACTION_CLAIMS.push(
   },
 );
 
+/**
+ * Offers to have a person contact the customer ("want me to have the team reach out?",
+ * "someone will call you", "¿quiere que el equipo le contacte?"). Only an unkept promise when
+ * nothing delivers the request, so callers enable this check when no handoff receiver exists.
+ */
+const CONTACT_OFFER: RegExp[] = [
+  /\b(?:have|get|ask)\s+(?:someone|somebody|a person|(?:the|our|your|a)\s+(?:[a-z-]+\s+){0,2}(?:team|department|advisor|adviser|salesperson|manager|specialist|rep(?:resentative)?|staff))\s+(?:to\s+)?(?:reach out|call|text|email|contact|get (?:back|in touch)|follow up)\b/i,
+  /\b(?:someone|somebody|a person|the (?:[a-z-]+\s+){0,2}(?:team|department|advisor|adviser|salesperson|manager|specialist))\s+(?:will|can|could|would|is going to|'ll|’ll)\s+(?:reach out|call you|text you|email you|contact you|get (?:back|in touch) (?:to|with) you|follow up)\b/i,
+  /\b(?:pass|send|forward|hand)\s+(?:this|it|that|your (?:request|details|info(?:rmation)?|question))\s+(?:along\s+)?(?:on\s+)?to\s+(?:the|our|a)\s+(?:[a-z-]+\s+){0,2}(?:team|department|advisor|adviser|salesperson|manager|specialist)\b/i,
+  /\b(?:a callback|call you back)\b/i,
+  /\bque\s+(?:alguien|el equipo|un asesor|una persona|el departamento|(?:el|la|su)\s+[a-záéíóú]+)\s+(?:de\s+[a-záéíóú]+\s+)?(?:le|lo|la|te)\s+(?:contacte|llame|escriba|devuelva la llamada)\b/i,
+  /\b(?:alguien|el equipo|un asesor)\s+(?:le|lo|la|te)\s+(?:contactará|llamará|va a (?:contactar|llamar))\b/i,
+];
+const CONTACT_NEGATION =
+  /\b(?:not|no|never|nobody|cannot|can't|can’t|won't|won’t|isn't|isn’t|don't|don’t|doesn't|doesn’t|unable|nunca|nadie|no puedo)\b/i;
+
+/** True when the text offers or promises that a person will contact the customer. */
+export function offersTeamContact(text: string): boolean {
+  for (const s of sentences(text)) {
+    const bare = s.replace(/["“][^"”]{0,200}["”]/g, ' ');
+    for (const re of CONTACT_OFFER) {
+      const m = re.exec(bare);
+      if (m && !CONTACT_NEGATION.test(bare.slice(0, m.index + m[0].length)))
+        return true;
+    }
+  }
+  return false;
+}
+
+export const CONTACT_OFFER_REASON =
+  'offered to have someone contact the customer, but nobody receives requests from this chat; point to the store phone instead';
+
 const SECRET =
   /\bsk-ant-[A-Za-z0-9_-]{8,}|\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}|\bAKIA[A-Z0-9]{12,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/;
 
@@ -59,9 +91,11 @@ function sentences(text: string): string[] {
 
 export function checkConversationReply(
   reply: string,
-  opts: { confirmedInContext?: boolean } = {},
+  opts: { confirmedInContext?: boolean; teamReachable?: boolean } = {},
 ): { ok: true } | { ok: false; reasons: string[] } {
   const reasons = new Set<string>();
+  if (opts.teamReachable === false && offersTeamContact(reply))
+    reasons.add(CONTACT_OFFER_REASON);
   if (SECRET.test(reply)) reasons.add('contained a credential-shaped string');
   for (const s of sentences(reply)) {
     // Quoted examples of what a customer or scammer might say are not claims.

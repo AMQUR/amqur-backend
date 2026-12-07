@@ -35,3 +35,36 @@ describe('conversation reply guard', () => {
     ).toBe(true);
   });
 });
+
+describe('offersTeamContact / teamReachable', () => {
+  const { offersTeamContact, checkConversationReply } =
+    jest.requireActual<typeof import('./reply-guard')>('./reply-guard');
+
+  it.each([
+    'Want me to have the parts team reach out?',
+    'Would you like me to have someone call you?',
+    'I can have a salesperson follow up with you.',
+    'Someone from the service department will reach out shortly.',
+    'Should I pass this along to the finance team?',
+    'Want a callback?',
+    '¿Quiere que alguien le contacte?',
+    '¿Le gustaría que el equipo de ventas le llame?',
+  ])('flags an offer of contact: %s', (text) => {
+    expect(offersTeamContact(text)).toBe(true);
+    expect(checkConversationReply(text, { teamReachable: false }).ok).toBe(
+      false,
+    );
+    // With a receiver the same offer can be kept.
+    expect(checkConversationReply(text, { teamReachable: true }).ok).toBe(true);
+  });
+
+  it.each([
+    'I can’t have anyone reach out from this chat yet — call the store at the number below.',
+    'Nobody can call you back from here; the store phone is fastest.',
+    'Call the store and ask for the parts department.',
+    'Our service team is open until 6 pm.',
+    'Todavía no puedo comunicarme con el equipo desde este chat.',
+  ])('allows honest wording: %s', (text) => {
+    expect(offersTeamContact(text)).toBe(false);
+  });
+});

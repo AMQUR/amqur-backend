@@ -2647,6 +2647,15 @@ export class ChatOrchestrator {
         );
         return;
       }
+      // No verified directory: still say so plainly and record nothing nobody would receive.
+      t.narration.push(
+        tr(
+          t.lang,
+          'I can’t reach the team from this chat yet — calling the store directly is the fastest way to a person.',
+          'Todavía no puedo comunicarme con el equipo desde este chat; llamar directamente a la agencia es lo más rápido.',
+        ),
+      );
+      return;
     }
     if (why === 'request' && (await this.cap(t, 'leadCapture')).allowed)
       this.wantSpecialist(
