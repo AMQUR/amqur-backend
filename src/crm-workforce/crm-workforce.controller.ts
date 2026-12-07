@@ -1350,16 +1350,13 @@ export class CrmWorkforceController {
     if (term.length < 2)
       throw new BadRequestException('enter_a_vin_stock_number_or_model');
     if (/^[A-HJ-NPR-Z0-9]{17}$/i.test(term)) {
-      const v = await this.inventory.getVehicleByVin(s.tenantId, term);
       return {
         by: 'vin',
-        results:
-          v && (!s.locationId || v.locationId === s.locationId) ? [v] : [],
+        results: await this.inventory.browseForStaff({ ...s, vin: term }),
       };
     }
-    const byStock = await this.inventory.getVehicleByStock(s.tenantId, term);
-    if (byStock && (!s.locationId || byStock.locationId === s.locationId))
-      return { by: 'stock', results: [byStock] };
+    const byStock = await this.inventory.browseForStaff({ ...s, stock: term });
+    if (byStock.length) return { by: 'stock', results: byStock };
     const [make, ...rest] = term.split(/\s+/);
     const results = await this.inventory.searchVehicles({
       tenantId: s.tenantId,

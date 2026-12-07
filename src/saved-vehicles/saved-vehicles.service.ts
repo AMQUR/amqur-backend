@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { customerInventoryFreshness } from '../integrations/vauto/customer-inventory-policy';
 import { PrismaService } from '../prisma/prisma.service';
 
 @Injectable()
@@ -23,10 +24,11 @@ export class SavedVehiclesService {
     consentOutbound?: boolean;
   }) {
     const vin = params.vin.toUpperCase().trim();
-    // Verify vehicle belongs to tenant before save
+    // Verify the VIN belongs to the tenant and is eligible for customer publication.
     const vehicle = await this.prisma.vehicle.findUnique({
       where: {
         tenantId_vin: { tenantId: params.tenantId, vin },
+        AND: [customerInventoryFreshness()],
       },
       select: { vin: true },
     });

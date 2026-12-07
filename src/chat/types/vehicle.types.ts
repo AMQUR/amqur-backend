@@ -15,6 +15,7 @@ export type InventoryVehicle = {
   mileage?: number;
 
   color?: string;
+  interiorColor?: string;
   drivetrain?: string;
   bodyType?: string;
 
