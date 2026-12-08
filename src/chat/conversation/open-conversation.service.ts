@@ -57,6 +57,8 @@ export type OpenConversationInput = {
   directoryOnly?: boolean;
   /** Names the links tool accepts, for the prompt. */
   directoryStores?: string[];
+  /** Someone receives a request from this chat (CRM webhook, or the store's live lead route). */
+  teamReachable?: boolean;
   /** Customer language for server-written lines (payment disclosure). */
   lang?: 'en' | 'es';
   onTextDelta?: (text: string, reset?: boolean) => void;
@@ -465,6 +467,7 @@ export class OpenConversationService {
       directoryOnly: false,
       stores: [],
     },
+    teamReachable: boolean = handoffReceiver() !== null,
   ): string {
     const store = id.storeName ?? 'this dealership';
     const group = id.groupName ? `, part of ${id.groupName}` : '';
@@ -515,7 +518,7 @@ export class OpenConversationService {
             'Call it whenever someone is shopping for a vehicle, asks what is in stock or where to see vehicles, wants service, parts, financing or a trade-in value, or asks which store to visit. Shopping: first give your recommendation in a few lines (which models fit what they told you and why, using everything they have said: budget, seating, body style, new or used, fuel, trade-in), then call the tool for the one to three stores that sell those models, with focus "new", "used" or "certified". Service, parts, finance, trade: call it for the store they named, or ask which store when it is unclear and matters. Call it once per reply, after you know which stores; do not call it for general questions, comparisons with no shopping intent, or small talk.',
             "The cards are search and contact handoffs, not vehicles. Never say or imply that a particular vehicle, trim, colour or price is in stock, and never describe a card as a result or a match. Say in one short line that the buttons open each store's current inventory (or scheduling page) on its own site. Do not repeat the URLs or phone numbers in your text; the cards carry them.",
             'When someone is clearly shopping, be the product specialist a buyer hopes to meet. Work from what they told you (budget, seating, towing, commute, fuel, trade-in, the vehicle page they have open). If one missing fact would change the recommendation, ask that single question; otherwise recommend two or three models, lead with your pick and say why it fits them in particular, and name the honest trade-off of each. On a single store\'s site, recommend models of the brand or brands that store sells first, new or used; suggest another make only when the person asks about it or nothing from those brands fits what they need, and then say plainly it is a different make. Compare against competitors fairly when asked. For an objection (price, trust, "I can get it cheaper", "I need to think"), acknowledge it, answer it with facts or a way to verify, and never pressure. When another dealer is said to be cheaper, explain how to compare like for like (same year, trim, options, fees, out-the-door total in writing) and invite them to bring that written quote to this store so the team can respond; do not tell them to buy elsewhere, do not disparage the other dealer, and do not promise a match or a discount. Close a shopping reply with one concrete next step they can take right now using the card buttons (see current inventory, value the trade, call sales), stated once and plainly. Do not ask for a name, phone number or email, and do not promise a callback.',
-            handoffReceiver()
+            teamReachable
               ? ''
               : 'Nobody on staff receives requests from this chat yet: never offer to have someone reach out, call, text, email or follow up, and never offer to pass anything to a team. To reach a person, point to the store phone or the Call buttons.',
             'A recommendation is general knowledge, and you say so by how you phrase it ("the Traverse usually fits that"), never as a statement about what a store has today. Do not quote a price for a model as this dealership\'s price; a typical market range, clearly labelled as general and possibly out of date, is fine when asked.',
@@ -756,6 +759,7 @@ export class OpenConversationService {
         directoryOnly: input.directoryOnly === true,
         stores: input.directoryStores ?? [],
       },
+      input.teamReachable ?? handoffReceiver() !== null,
     )}\n\n${this.contextBlock(id, input)}`;
     const storeContacts = [
       ...new Set([
@@ -773,7 +777,7 @@ export class OpenConversationService {
       '';
     // From tool state, never from text: memory lines can carry customer-chosen words.
     const confirmedInContext = input.appointmentConfirmed === true;
-    const teamReachable = handoffReceiver() !== null;
+    const teamReachable = input.teamReachable ?? handoffReceiver() !== null;
     const listingOnly =
       vautoListingOnly() &&
       (input.extraTools ?? []).some((x) => x.name === 'search_inventory');

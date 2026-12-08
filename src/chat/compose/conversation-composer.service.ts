@@ -34,6 +34,8 @@ export function tooLong(
 
 export type ComposeInput = {
   message: string;
+  /** Someone receives a request from this chat (CRM webhook, or the store's live lead route). */
+  teamReachable?: boolean;
   /** recent transcript, oldest first; contact details are redacted before egress by the router */
   transcript: Array<{ role: 'USER' | 'ASSISTANT'; content: string }>;
   /** compact structured memory (selected vehicle, budget, department, open requests …) */
@@ -88,6 +90,7 @@ export class ConversationComposerService {
     name: string,
     language: string,
     style?: ComposeInput['styleHints'],
+    teamReachable: boolean = handoffReceiver() !== null,
   ): string {
     const tone = style?.tone ?? 'concise';
     const brevity = style?.brevity ?? 'short';
@@ -113,7 +116,7 @@ export class ConversationComposerService {
       'SERVER DRAFT is a correct, safe answer built from the tools. Keep its facts and its caveats ("estimate", "request", "preview", "in transit", "demo", "not confirmed") whenever you mention the related thing. Prefer shortening the draft over expanding it. You may replace its follow-up with ONE better question.',
       'A TOOL FACT that starts with STORE IDENTITY is verified: when the customer asks which store, location or dealership this is, answer from it — even if SERVER DRAFT says the location cannot be confirmed. Never present another store in the group as this one.',
       'Never say anything is confirmed, booked, approved, reserved, on hold or that someone was notified unless SERVER DRAFT says so.',
-      ...(handoffReceiver()
+      ...(teamReachable
         ? []
         : [
             'Nobody on staff receives requests from this chat yet: never offer to have someone reach out, call, text or follow up. To reach a person, point to the store phone.',
@@ -174,6 +177,7 @@ export class ConversationComposerService {
             input.assistantName,
             input.language,
             input.styleHints,
+            input.teamReachable ?? handoffReceiver() !== null,
           ),
           messages: [{ role: 'user', content: this.user(input, feedback) }],
           maxTokens: 220,
@@ -218,7 +222,9 @@ export class ConversationComposerService {
         liveText: input.live,
       });
       // Grounding first; then length, so a correct but rambling reply is shortened, not kept.
-      const offersContact = !handoffReceiver() && offersTeamContact(text);
+      const offersContact =
+        !(input.teamReachable ?? handoffReceiver() !== null) &&
+        offersTeamContact(text);
       const v: { ok: true } | { ok: false; reasons: string[] } = offersContact
         ? { ok: false, reasons: [CONTACT_OFFER_REASON] }
         : checked.ok &&

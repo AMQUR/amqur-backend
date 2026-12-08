@@ -443,6 +443,11 @@ function offerFor(q: Question): OfferKind {
 }
 
 type Turn = {
+  /**
+   * Someone receives a person request from this turn: the CRM webhook, or this store's live,
+   * verified lead route (leadCapture allowed), which delivers it to the store's CRM as a lead.
+   */
+  teamReachable: boolean;
   s: TurnSession;
   st: JourneyState;
   tenantId: string;
@@ -907,6 +912,7 @@ export class ChatOrchestrator {
     }
 
     const t: Turn = {
+      teamReachable: handoffReceiver() !== null,
       s,
       st,
       tenantId,
@@ -944,6 +950,9 @@ export class ChatOrchestrator {
       pinnedVin: input.pinnedVin,
       resumeSearch: input.resumeSearch,
     };
+
+    if (!t.teamReachable)
+      t.teamReachable = (await this.cap(t, 'leadCapture')).allowed;
 
     // Language: explicit choice or confident detection; stays sticky once chosen.
     if (hasIntent(u, 'LANGUAGE_SWITCH') && u.entities.language) {
@@ -1329,6 +1338,7 @@ export class ChatOrchestrator {
       directoryStores: directory?.stores.map((d) => d.name) ?? [],
       appointmentConfirmed:
         st.appointment?.status === 'CONFIRMED' && !st.appointment.sandbox,
+      teamReachable: t.teamReachable,
       lang: t.lang === 'es' ? 'es' : 'en',
       onTextDelta: t.onTextDelta,
       signal: t.signal,
@@ -1437,7 +1447,7 @@ export class ChatOrchestrator {
     if (
       wantsPerson &&
       !flags.typedContact &&
-      handoffReceiver() &&
+      t.teamReachable &&
       (await this.cap(t, 'handoff')).allowed
     )
       return null;
@@ -1526,7 +1536,7 @@ export class ChatOrchestrator {
   private async storesWhenStaffUnreachable(
     t: Turn,
   ): Promise<DealerStore[] | null> {
-    if (handoffReceiver()) return null;
+    if (t.teamReachable) return null;
     const directory = await this.dealerDirectory(t);
     if (!directory) return null;
     const named = storesNamedIn(t.message ?? '', directory.stores);
@@ -2236,10 +2246,7 @@ export class ChatOrchestrator {
     offer?: OfferKind,
   ) {
     // Never offer to have someone reach out when nothing would deliver the request.
-    if (
-      (key === 'confirm_handoff' || offer === 'handoff') &&
-      !handoffReceiver()
-    )
+    if ((key === 'confirm_handoff' || offer === 'handoff') && !t.teamReachable)
       return;
     t.questions.push({ key, text, priority, ...(offer ? { offer } : {}) });
   }
@@ -9483,6 +9490,7 @@ export class ChatOrchestrator {
       this.emitStatus(t, 'composing');
       const res = await this.composer.compose({
         message: t.message,
+        teamReachable: t.teamReachable,
         transcript,
         memory: this.memorySummary(t),
         draft,
@@ -9619,7 +9627,7 @@ export class ChatOrchestrator {
         const inferred = offerFor({ key: 'none', text: asked, priority: 9 });
         // A model-written "want someone to reach out?" is not an offer we can keep with no receiver.
         const kind =
-          inferred === 'handoff' && !handoffReceiver() ? 'other' : inferred;
+          inferred === 'handoff' && !t.teamReachable ? 'other' : inferred;
         if (kind !== 'other' || !st.lastOffer)
           st.lastOffer = {
             kind,
