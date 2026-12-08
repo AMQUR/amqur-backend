@@ -131,7 +131,12 @@ describe('InventoryEngine.searchVehicles', () => {
     const { AND } = lastWhere();
     expect(AND).toEqual(
       expect.arrayContaining([
-        { bodyType: { contains: 'SUV', mode: 'insensitive' } },
+        {
+          OR: [
+            { bodyType: { contains: 'SUV', mode: 'insensitive' } },
+            { bodyType: { contains: 'Sport Utility', mode: 'insensitive' } },
+          ],
+        },
       ]),
     );
   });
