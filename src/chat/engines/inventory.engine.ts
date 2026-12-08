@@ -213,7 +213,9 @@ export class InventoryEngine {
     };
   }
 
-  async searchVehicles(c: InventoryCriteria) {
+  private customerSearchWhere(
+    c: InventoryCriteria,
+  ): Prisma.VehicleWhereInput[] {
     const AND: Prisma.VehicleWhereInput[] = [
       InventoryEngine.ownerScope(c.tenantId),
       InventoryEngine.liveOnly(),
@@ -305,6 +307,23 @@ export class InventoryEngine {
         });
       }
     }
+    return AND;
+  }
+
+  /**
+   * Exact number of customer-visible matches. searchVehicles returns at most `limit` rows, so
+   * its length is not a total: quoting it as "N listed" understated real stock. Null when a
+   * feature filter applies (that filter runs after the query, so a DB count would overstate).
+   */
+  async countVehicles(c: InventoryCriteria): Promise<number | null> {
+    if (c.features?.length) return null;
+    return this.prisma.vehicle.count({
+      where: { AND: this.customerSearchWhere(c) },
+    });
+  }
+
+  async searchVehicles(c: InventoryCriteria) {
+    const AND = this.customerSearchWhere(c);
     const orderBy: Prisma.VehicleOrderByWithRelationInput[] =
       c.sortBy === 'price_asc'
         ? [{ price: 'asc' }]

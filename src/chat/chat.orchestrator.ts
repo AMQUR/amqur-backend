@@ -1805,6 +1805,18 @@ export class ChatOrchestrator {
           { hasModel: !!criteria.model, hasBudget: !!criteria.maxPrice },
           t.s.externalKey,
         );
+        // found is capped at the search limit; quote the real total, never the cap.
+        const totalMatches =
+          found.length >= 24
+            ? ((await this.inventory.countVehicles({
+                tenantId: t.tenantId,
+                locationId: t.locationId,
+                ...criteria,
+                ...(priceUnpublished
+                  ? { maxPrice: undefined, sortBy: undefined }
+                  : {}),
+              })) ?? null)
+            : found.length;
         const shown = found.slice(0, 6);
         // What the customer is shopping for now — the tool lane reads this on later turns.
         t.st.department = 'sales';
@@ -1831,7 +1843,8 @@ export class ChatOrchestrator {
           dataset: simulated
             ? 'DEMONSTRATION dataset (simulated vehicles, not live dealership stock)'
             : 'dealership inventory feed',
-          totalMatches: found.length,
+          totalMatches:
+            totalMatches ?? `at least ${found.length} (exact total unknown)`,
           ...(priceUnpublished
             ? {
                 priceFilter:
