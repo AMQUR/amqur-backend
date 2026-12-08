@@ -56,9 +56,29 @@ export type OpenConversationInput = {
   directoryOnly?: boolean;
   /** Names the links tool accepts, for the prompt. */
   directoryStores?: string[];
+  /** Customer language for server-written lines (payment disclosure). */
+  lang?: 'en' | 'es';
   onTextDelta?: (text: string, reset?: boolean) => void;
   signal?: AbortSignal;
 };
+
+/** Owner-approved 2026-12-08 disclosure; added by the server, never left to the model. */
+export const PAYMENT_DISCLOSURE = {
+  en: 'Estimate based only on the numbers you entered. Not a quote, offer or credit approval. Taxes, fees and lender terms vary.',
+  es: 'Estimado basado solo en los números que usted dio. No es una cotización, oferta ni aprobación de crédito. Los impuestos, cargos y términos del prestamista varían.',
+} as const;
+
+/** A reply that used the loan calculator always ends with the payment disclosure, once. */
+export function withPaymentDisclosure(
+  text: string,
+  toolsUsed: string[],
+  lang: 'en' | 'es' = 'en',
+): string {
+  if (!toolsUsed.includes('loan_payment')) return text;
+  const line = PAYMENT_DISCLOSURE[lang];
+  if (text.includes(line)) return text;
+  return `${text.trimEnd()}\n\n${line}`;
+}
 
 export type OpenConversationResult =
   | {
@@ -894,6 +914,7 @@ export class OpenConversationService {
     }
     if (!text) return { ok: false, reason: 'empty_completion' };
     this.metrics.increment('chat.open_conversation.answered');
+    text = withPaymentDisclosure(text, toolsUsed, input.lang);
     return {
       ok: true,
       text,

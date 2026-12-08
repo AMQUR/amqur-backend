@@ -1325,6 +1325,7 @@ export class ChatOrchestrator {
       directoryStores: directory?.stores.map((d) => d.name) ?? [],
       appointmentConfirmed:
         st.appointment?.status === 'CONFIRMED' && !st.appointment.sandbox,
+      lang: t.lang === 'es' ? 'es' : 'en',
       onTextDelta: t.onTextDelta,
       signal: t.signal,
     });
@@ -2622,6 +2623,27 @@ export class ChatOrchestrator {
     // Same rule as the direct "talk to a person" path: with no receiver, a request for a person
     // (including a "yes" to an earlier offer) must not be logged into a queue nobody watches.
     // Complaints keep their record for audit; their wording is already honest.
+    // A store whose verified ADF route is live (leadCapture allowed) receives a person request
+    // as a lead in its own CRM: collect the name and a phone or email, then send it. No
+    // escalation row is written for it — the lead is the delivery, and an unnotified escalation
+    // would only add to a queue nobody watches.
+    if (
+      why === 'request' &&
+      !handoffReceiver() &&
+      (await this.cap(t, 'leadCapture')).allowed
+    ) {
+      this.wantSpecialist(
+        t,
+        /\b(?:call|text|reach) me\b|\bcall ?back\b|\bll[aá]m(?:e|en)me\b/i.test(
+          t.message,
+        )
+          ? 'callback'
+          : 'salesperson',
+      );
+      this.metrics.increment('chat.handoff_via_crm_lead');
+      t.toolCount += 1;
+      return;
+    }
     if (why === 'request' && !handoffReceiver()) {
       const stores = await this.storesWhenStaffUnreachable(t);
       if (stores) {
@@ -8874,7 +8896,9 @@ export class ChatOrchestrator {
           ? 'widget_service'
           : st.department === 'parts'
             ? 'widget_parts'
-            : 'widget',
+            : st.specialist?.reason === 'callback'
+              ? 'widget_callback'
+              : 'widget',
       ),
       score: score.score,
       stage: score.stage,
@@ -8925,11 +8949,13 @@ export class ChatOrchestrator {
       const via = st.contact.phone
         ? tr(t.lang, 'by phone', 'por teléfono')
         : tr(t.lang, 'by email', 'por correo');
+      // The lead is queued for this store's CRM; it is not yet confirmed as received or
+      // picked up, so say "on its way", never "confirmed" or "someone has been notified".
       t.narration.push(
         tr(
           t.lang,
-          `Thanks, ${st.contact.firstName}. A specialist${store?.name ? ` from ${store.name}` : ''} will reach out shortly ${via}.`,
-          `Gracias, ${st.contact.firstName}. Un especialista${store?.name ? ` de ${store.name}` : ''} le contactará pronto ${via}.`,
+          `Thanks, ${st.contact.firstName}. Your request is on its way to ${store?.name ? `${store.name}'s` : 'the'} team, and they'll follow up ${via}.`,
+          `Gracias, ${st.contact.firstName}. Su solicitud va en camino al equipo${store?.name ? ` de ${store.name}` : ''}, y le darán seguimiento ${via}.`,
         ),
       );
       t.lockReply = true;
