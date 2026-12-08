@@ -86,6 +86,28 @@ export function vehicleHasFeature(
  */
 export const SYNTHETIC_SOURCE = 'synthetic_demo';
 
+/**
+ * Body-type words a customer (or the model) uses, mapped to the spellings feeds store.
+ * vAuto writes "4D Sport Utility" / "4D Crew Cab", so "SUV" or "Truck" alone matched nothing.
+ */
+export function bodyTypeTerms(bodyType: string): string[] {
+  const b = bodyType.trim().toLowerCase();
+  if (b === 'suv' || b.includes('sport utility'))
+    return ['SUV', 'Sport Utility'];
+  if (b === 'truck' || b === 'pickup')
+    return [
+      'truck',
+      'pickup',
+      'Crew Cab',
+      'Quad Cab',
+      'Regular Cab',
+      'Extended Cab',
+      'King Cab',
+    ];
+  if (b === 'van' || b === 'minivan') return ['van'];
+  return [bodyType.trim()];
+}
+
 @Injectable()
 export class InventoryEngine {
   constructor(private readonly prisma: PrismaService) {}
@@ -229,10 +251,9 @@ export class InventoryEngine {
       AND.push({ color: { contains: c.color, mode: 'insensitive' } });
     if (c.bodyType)
       AND.push({
-        bodyType: {
-          contains: c.bodyType === 'Truck' ? 'truck' : c.bodyType,
-          mode: 'insensitive',
-        },
+        OR: bodyTypeTerms(c.bodyType).map((term) => ({
+          bodyType: { contains: term, mode: 'insensitive' as const },
+        })),
       });
     if (c.drivetrain) {
       const dt =
