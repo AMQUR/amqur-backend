@@ -99,11 +99,38 @@ function sentences(text: string): string[] {
     .filter(Boolean);
 }
 
+/**
+ * Stock claims about a vehicle. Under listed mode the store's units are LISTED in the current
+ * inventory export, not confirmed available, so these are never sent.
+ */
+const STOCK_CLAIM =
+  /\b(?:in stock|on (?:the|our) lot|(?:is|are|it's|it’s|they're|they’re)\s+(?:still\s+|currently\s+)?available|available (?:now|today|right now)|en existencia|en inventario disponible|(?:está|están) disponibles?)\b/i;
+const STOCK_NEGATION =
+  /\b(?:not|no|never|isn't|isn’t|aren't|aren’t|can't|can’t|cannot|don't|don’t|won't|won’t|unable|confirm|verify|no está|no están)\b/i;
+
+export const STOCK_CLAIM_REASON =
+  'said a listed vehicle is in stock or available; say it is listed in the current inventory and that the store confirms availability';
+
+export function claimsStock(text: string): boolean {
+  for (const s of sentences(text)) {
+    const bare = s.replace(/["“][^"”]{0,200}["”]/g, ' ');
+    const m = STOCK_CLAIM.exec(bare);
+    if (m && !STOCK_NEGATION.test(bare.slice(0, m.index + m[0].length)))
+      return true;
+  }
+  return false;
+}
+
 export function checkConversationReply(
   reply: string,
-  opts: { confirmedInContext?: boolean; teamReachable?: boolean } = {},
+  opts: {
+    confirmedInContext?: boolean;
+    teamReachable?: boolean;
+    listingOnly?: boolean;
+  } = {},
 ): { ok: true } | { ok: false; reasons: string[] } {
   const reasons = new Set<string>();
+  if (opts.listingOnly && claimsStock(reply)) reasons.add(STOCK_CLAIM_REASON);
   if (opts.teamReachable === false && offersTeamContact(reply))
     reasons.add(CONTACT_OFFER_REASON);
   if (EXAMPLE_FINANCE.test(reply.replace(/```[\s\S]*?```/g, ' ')))

@@ -12,6 +12,7 @@ import { isProductionTier } from '../../config/deployment-tier';
 import { evaluateExpression, formatNumber, loanPayment } from './calculator';
 import { checkConversationReply } from './reply-guard';
 import { handoffReceiver } from '../../escalations/handoff-receiver';
+import { vautoListingOnly } from '../../integrations/vauto/customer-inventory-policy';
 
 export const OPEN_CONVERSATION_PROMPT_VERSION =
   'open-conversation-v3-2026-12-07-brand-first';
@@ -56,9 +57,31 @@ export type OpenConversationInput = {
   directoryOnly?: boolean;
   /** Names the links tool accepts, for the prompt. */
   directoryStores?: string[];
+  /** Someone receives a request from this chat (CRM webhook, or the store's live lead route). */
+  teamReachable?: boolean;
+  /** Customer language for server-written lines (payment disclosure). */
+  lang?: 'en' | 'es';
   onTextDelta?: (text: string, reset?: boolean) => void;
   signal?: AbortSignal;
 };
+
+/** Owner-approved 2026-12-08 disclosure; added by the server, never left to the model. */
+export const PAYMENT_DISCLOSURE = {
+  en: 'Estimate based only on the numbers you entered. Not a quote, offer or credit approval. Taxes, fees and lender terms vary.',
+  es: 'Estimado basado solo en los números que usted dio. No es una cotización, oferta ni aprobación de crédito. Los impuestos, cargos y términos del prestamista varían.',
+} as const;
+
+/** A reply that used the loan calculator always ends with the payment disclosure, once. */
+export function withPaymentDisclosure(
+  text: string,
+  toolsUsed: string[],
+  lang: 'en' | 'es' = 'en',
+): string {
+  if (!toolsUsed.includes('loan_payment')) return text;
+  const line = PAYMENT_DISCLOSURE[lang];
+  if (text.includes(line)) return text;
+  return `${text.trimEnd()}\n\n${line}`;
+}
 
 export type OpenConversationResult =
   | {
@@ -444,6 +467,7 @@ export class OpenConversationService {
       directoryOnly: false,
       stores: [],
     },
+    teamReachable: boolean = handoffReceiver() !== null,
   ): string {
     const store = id.storeName ?? 'this dealership';
     const group = id.groupName ? `, part of ${id.groupName}` : '';
@@ -481,7 +505,10 @@ export class OpenConversationService {
           ]
         : [
             inventoryTool
-              ? 'Inventory: you have a search_inventory tool. Use it whenever someone wants to see, find or shop for vehicles at this store, and again whenever they change what they want (budget, colour, body style, model, new or used) — keep every preference they have already given unless they changed it, and work out the new numbers yourself (a budget "raised by $5,000" from $45,000 is $50,000). The tool result is the only inventory you know: never mention a vehicle, price or availability that is not in it. The chat displays a card with this reply for each vehicle the tool marks as shown (do not say where on the screen), so do not re-list every detail; say what you found in a sentence or two and point out what matters (best match, what is over budget, what is missing). If the result is from the demonstration dataset, say so once, plainly. If nothing matches, say that, and offer the nearest real alternative from the result or a different search — never invent one. The search cannot filter by seating rows or features you were not given; when someone asks for three rows, use what you know about which models have a third row to search those models, and say that seating should be confirmed on the specific vehicle.'
+              ? 'Inventory: you have a search_inventory tool. Use it whenever someone wants to see, find or shop for vehicles at this store, and again whenever they change what they want (budget, colour, body style, model, new or used) — keep every preference they have already given unless they changed it, and work out the new numbers yourself (a budget "raised by $5,000" from $45,000 is $50,000). The tool result is the only inventory you know: never mention a vehicle, price or availability that is not in it. The chat displays a card with this reply for each vehicle the tool marks as shown (do not say where on the screen), so do not re-list every detail; say what you found in a sentence or two and point out what matters (best match, what is over budget, what is missing). If the result is from the demonstration dataset, say so once, plainly. If nothing matches, say that, and offer the nearest real alternative from the result or a different search — never invent one. The search cannot filter by seating rows or features you were not given; when someone asks for three rows, use what you know about which models have a third row to search those models, and say that seating should be confirmed on the specific vehicle.' +
+                (vautoListingOnly()
+                  ? ' The store\'s vehicles come from its current inventory export and are LISTED, not confirmed available: say "listed in our current inventory" (or "en nuestro inventario actual"), never in stock, available or on the lot, and say the team confirms availability. No prices are published for them, so do not state, estimate or compare prices for these units.'
+                  : '')
               : 'Inventory search runs in this same chat when someone asks for it plainly ("show me SUVs under $45,000"); tell them they can simply ask. You cannot see inventory from here.',
             'This same chat also has dealership tools that run when someone asks for them plainly — a payment estimate on a vehicle that is on screen, an out-the-door quote request, a trade-in appraisal request, requesting a test drive or service visit, a parts request, and bringing in a person. When someone wants one of those, tell them in a line that they can simply say it. Do not act as if you performed it.',
           ]),
@@ -491,7 +518,7 @@ export class OpenConversationService {
             'Call it whenever someone is shopping for a vehicle, asks what is in stock or where to see vehicles, wants service, parts, financing or a trade-in value, or asks which store to visit. Shopping: first give your recommendation in a few lines (which models fit what they told you and why, using everything they have said: budget, seating, body style, new or used, fuel, trade-in), then call the tool for the one to three stores that sell those models, with focus "new", "used" or "certified". Service, parts, finance, trade: call it for the store they named, or ask which store when it is unclear and matters. Call it once per reply, after you know which stores; do not call it for general questions, comparisons with no shopping intent, or small talk.',
             "The cards are search and contact handoffs, not vehicles. Never say or imply that a particular vehicle, trim, colour or price is in stock, and never describe a card as a result or a match. Say in one short line that the buttons open each store's current inventory (or scheduling page) on its own site. Do not repeat the URLs or phone numbers in your text; the cards carry them.",
             'When someone is clearly shopping, be the product specialist a buyer hopes to meet. Work from what they told you (budget, seating, towing, commute, fuel, trade-in, the vehicle page they have open). If one missing fact would change the recommendation, ask that single question; otherwise recommend two or three models, lead with your pick and say why it fits them in particular, and name the honest trade-off of each. On a single store\'s site, recommend models of the brand or brands that store sells first, new or used; suggest another make only when the person asks about it or nothing from those brands fits what they need, and then say plainly it is a different make. Compare against competitors fairly when asked. For an objection (price, trust, "I can get it cheaper", "I need to think"), acknowledge it, answer it with facts or a way to verify, and never pressure. When another dealer is said to be cheaper, explain how to compare like for like (same year, trim, options, fees, out-the-door total in writing) and invite them to bring that written quote to this store so the team can respond; do not tell them to buy elsewhere, do not disparage the other dealer, and do not promise a match or a discount. Close a shopping reply with one concrete next step they can take right now using the card buttons (see current inventory, value the trade, call sales), stated once and plainly. Do not ask for a name, phone number or email, and do not promise a callback.',
-            handoffReceiver()
+            teamReachable
               ? ''
               : 'Nobody on staff receives requests from this chat yet: never offer to have someone reach out, call, text, email or follow up, and never offer to pass anything to a team. To reach a person, point to the store phone or the Call buttons.',
             'A recommendation is general knowledge, and you say so by how you phrase it ("the Traverse usually fits that"), never as a statement about what a store has today. Do not quote a price for a model as this dealership\'s price; a typical market range, clearly labelled as general and possibly out of date, is fine when asked.',
@@ -732,6 +759,7 @@ export class OpenConversationService {
         directoryOnly: input.directoryOnly === true,
         stores: input.directoryStores ?? [],
       },
+      input.teamReachable ?? handoffReceiver() !== null,
     )}\n\n${this.contextBlock(id, input)}`;
     const storeContacts = [
       ...new Set([
@@ -749,7 +777,10 @@ export class OpenConversationService {
       '';
     // From tool state, never from text: memory lines can carry customer-chosen words.
     const confirmedInContext = input.appointmentConfirmed === true;
-    const teamReachable = handoffReceiver() !== null;
+    const teamReachable = input.teamReachable ?? handoffReceiver() !== null;
+    const listingOnly =
+      vautoListingOnly() &&
+      (input.extraTools ?? []).some((x) => x.name === 'search_inventory');
     // Streaming gate: text reaches the client one finished sentence at a time, and only after
     // that sentence passed the reply guard. A rejected sentence stops the stream and retracts
     // what was shown; the reply is then repaired (unstreamed) or handed to the tool lane.
@@ -771,7 +802,11 @@ export class OpenConversationService {
       if (!chunk) return;
       if (!final && (chunk.match(/```/g) ?? []).length % 2 === 1) return;
       if (
-        !checkConversationReply(chunk, { confirmedInContext, teamReachable }).ok
+        !checkConversationReply(chunk, {
+          confirmedInContext,
+          teamReachable,
+          listingOnly,
+        }).ok
       ) {
         blocked = true;
         held = '';
@@ -862,6 +897,7 @@ export class OpenConversationService {
     const verdict = checkConversationReply(text, {
       confirmedInContext,
       teamReachable,
+      listingOnly,
     });
     if (!verdict.ok) {
       // The streamed text is replaced by the final envelope, so a corrected reply wins.
@@ -882,7 +918,11 @@ export class OpenConversationService {
       const fixed = second?.ok ? second.result.text.trim() : '';
       if (
         fixed &&
-        checkConversationReply(fixed, { confirmedInContext, teamReachable }).ok
+        checkConversationReply(fixed, {
+          confirmedInContext,
+          teamReachable,
+          listingOnly,
+        }).ok
       ) {
         text = fixed;
         repaired = true;
@@ -894,6 +934,7 @@ export class OpenConversationService {
     }
     if (!text) return { ok: false, reason: 'empty_completion' };
     this.metrics.increment('chat.open_conversation.answered');
+    text = withPaymentDisclosure(text, toolsUsed, input.lang);
     return {
       ok: true,
       text,

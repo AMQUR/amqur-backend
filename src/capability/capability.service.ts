@@ -5,6 +5,11 @@ import {
   readLeadDeliveryEnv,
 } from '../integrations/adf/lead-delivery-gates';
 import { Injectable } from '@nestjs/common';
+import {
+  customerInventoryFreshness,
+  VAUTO_SFTP_SOURCE,
+  vautoListedMode,
+} from '../integrations/vauto/customer-inventory-policy';
 import { PrismaService } from '../prisma/prisma.service';
 import { FeatureFlagsService } from '../feature-flags/feature-flags.service';
 import { isProductionTier } from '../config/deployment-tier';
@@ -270,6 +275,25 @@ export class CapabilityService {
     const hideSynthetic = isProductionTier()
       ? { NOT: { source: 'synthetic_demo' as const } }
       : {};
+
+    // Listed mode: fresh vAuto units in the current export make the chain ready; they are
+    // shown as listed, never as available (customer-inventory-policy).
+    if (vautoListedMode()) {
+      const listed = await this.prisma.vehicle.count({
+        where: {
+          tenantId,
+          ...(locationId ? { locationId } : {}),
+          AND: [
+            customerInventoryFreshness(),
+            {
+              status: 'PENDING_RECONCILIATION',
+              source: { startsWith: VAUTO_SFTP_SOURCE },
+            },
+          ],
+        },
+      });
+      if (listed > 0) return { ok: true, reason: 'vauto_listed_present' };
+    }
 
     const vehicleCount = await this.prisma.vehicle.count({
       where: {

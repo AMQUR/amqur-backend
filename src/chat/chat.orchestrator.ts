@@ -44,6 +44,10 @@ import {
 } from '../locations/store-hours.service';
 import { EscalationsService } from '../escalations/escalations.service';
 import { handoffReceiver } from '../escalations/handoff-receiver';
+import {
+  listedWording,
+  vautoListingOnly,
+} from '../integrations/vauto/customer-inventory-policy';
 import { LeadsService } from '../leads/leads.service';
 import { LeadSignal, scoreJourney } from '../leads/lead-scoring';
 import {
@@ -439,6 +443,11 @@ function offerFor(q: Question): OfferKind {
 }
 
 type Turn = {
+  /**
+   * Someone receives a person request from this turn: the CRM webhook, or this store's live,
+   * verified lead route (leadCapture allowed), which delivers it to the store's CRM as a lead.
+   */
+  teamReachable: boolean;
   s: TurnSession;
   st: JourneyState;
   tenantId: string;
@@ -903,6 +912,7 @@ export class ChatOrchestrator {
     }
 
     const t: Turn = {
+      teamReachable: handoffReceiver() !== null,
       s,
       st,
       tenantId,
@@ -940,6 +950,9 @@ export class ChatOrchestrator {
       pinnedVin: input.pinnedVin,
       resumeSearch: input.resumeSearch,
     };
+
+    if (!t.teamReachable)
+      t.teamReachable = (await this.cap(t, 'leadCapture')).allowed;
 
     // Language: explicit choice or confident detection; stays sticky once chosen.
     if (hasIntent(u, 'LANGUAGE_SWITCH') && u.entities.language) {
@@ -1325,6 +1338,8 @@ export class ChatOrchestrator {
       directoryStores: directory?.stores.map((d) => d.name) ?? [],
       appointmentConfirmed:
         st.appointment?.status === 'CONFIRMED' && !st.appointment.sandbox,
+      teamReachable: t.teamReachable,
+      lang: t.lang === 'es' ? 'es' : 'en',
       onTextDelta: t.onTextDelta,
       signal: t.signal,
     });
@@ -1432,7 +1447,7 @@ export class ChatOrchestrator {
     if (
       wantsPerson &&
       !flags.typedContact &&
-      handoffReceiver() &&
+      t.teamReachable &&
       (await this.cap(t, 'handoff')).allowed
     )
       return null;
@@ -1521,7 +1536,7 @@ export class ChatOrchestrator {
   private async storesWhenStaffUnreachable(
     t: Turn,
   ): Promise<DealerStore[] | null> {
-    if (handoffReceiver()) return null;
+    if (t.teamReachable) return null;
     const directory = await this.dealerDirectory(t);
     if (!directory) return null;
     const named = storesNamedIn(t.message ?? '', directory.stores);
@@ -1749,12 +1764,34 @@ export class ChatOrchestrator {
           'Checking inventory',
           'Revisando inventario',
         );
-        const found = await this.inventory.searchVehicles({
+        let found = await this.inventory.searchVehicles({
           tenantId: t.tenantId,
           locationId: t.locationId,
           ...criteria,
           limit: 24,
         });
+        // Listed units carry no published price, so a budget filter would silently hide every
+        // one of them. Show the listed units that match everything else and say the price is
+        // not published, instead of claiming nothing fits the budget.
+        let priceUnpublished = false;
+        if (
+          !found.length &&
+          vautoListingOnly() &&
+          process.env.AMQUR_VAUTO_PUBLISH_PRICES !== 'true' &&
+          (criteria.maxPrice !== undefined ||
+            criteria.sortBy === 'price_asc' ||
+            criteria.sortBy === 'price_desc')
+        ) {
+          found = await this.inventory.searchVehicles({
+            tenantId: t.tenantId,
+            locationId: t.locationId,
+            ...criteria,
+            maxPrice: undefined,
+            sortBy: undefined,
+            limit: 24,
+          });
+          priceUnpublished = found.length > 0;
+        }
         t.toolCount += 1;
         t.sources.add('inventory_db');
         this.signal(t, 'inventory_search');
@@ -1795,6 +1832,12 @@ export class ChatOrchestrator {
             ? 'DEMONSTRATION dataset (simulated vehicles, not live dealership stock)'
             : 'dealership inventory feed',
           totalMatches: found.length,
+          ...(priceUnpublished
+            ? {
+                priceFilter:
+                  'NOT APPLIED: these listed units have no published price, so none can be confirmed under the budget or sorted by price. Say so plainly; the store gives the price.',
+              }
+            : {}),
           cardsShownToCustomer: shown.length,
           vehicles: found.slice(0, 12).map((v, i) => ({
             shownAsCard: i < shown.length,
@@ -1809,10 +1852,15 @@ export class ChatOrchestrator {
             condition: v.condition,
             mileage: v.mileage,
             price: v.price ?? null,
-            status: v.status,
+            status:
+              v.status === 'PENDING_RECONCILIATION'
+                ? `LISTED in the store's current inventory as of ${v.lastSeenAt ?? 'the latest export'} (not confirmed available)`
+                : v.status,
             stock: v.stock ?? null,
           })),
-          note: 'Prices are listed prices before taxes and fees unless the store states otherwise. Availability must be confirmed by the store.',
+          note: vautoListingOnly()
+            ? 'These vehicles are LISTED in the store\'s current inventory export. Say they are listed ("listed in our current inventory"), never that they are in stock, available or on the lot; the store confirms availability. No price is published for these units: do not state or estimate one.'
+            : 'Prices are listed prices before taxes and fees unless the store states otherwise. Availability must be confirmed by the store.',
         });
       },
     };
@@ -2198,10 +2246,7 @@ export class ChatOrchestrator {
     offer?: OfferKind,
   ) {
     // Never offer to have someone reach out when nothing would deliver the request.
-    if (
-      (key === 'confirm_handoff' || offer === 'handoff') &&
-      !handoffReceiver()
-    )
+    if ((key === 'confirm_handoff' || offer === 'handoff') && !t.teamReachable)
       return;
     t.questions.push({ key, text, priority, ...(offer ? { offer } : {}) });
   }
@@ -2622,6 +2667,27 @@ export class ChatOrchestrator {
     // Same rule as the direct "talk to a person" path: with no receiver, a request for a person
     // (including a "yes" to an earlier offer) must not be logged into a queue nobody watches.
     // Complaints keep their record for audit; their wording is already honest.
+    // A store whose verified ADF route is live (leadCapture allowed) receives a person request
+    // as a lead in its own CRM: collect the name and a phone or email, then send it. No
+    // escalation row is written for it — the lead is the delivery, and an unnotified escalation
+    // would only add to a queue nobody watches.
+    if (
+      why === 'request' &&
+      !handoffReceiver() &&
+      (await this.cap(t, 'leadCapture')).allowed
+    ) {
+      this.wantSpecialist(
+        t,
+        /\b(?:call|text|reach) me\b|\bcall ?back\b|\bll[aá]m(?:e|en)me\b/i.test(
+          t.message,
+        )
+          ? 'callback'
+          : 'salesperson',
+      );
+      this.metrics.increment('chat.handoff_via_crm_lead');
+      t.toolCount += 1;
+      return;
+    }
     if (why === 'request' && !handoffReceiver()) {
       const stores = await this.storesWhenStaffUnreachable(t);
       if (stores) {
@@ -8874,7 +8940,9 @@ export class ChatOrchestrator {
           ? 'widget_service'
           : st.department === 'parts'
             ? 'widget_parts'
-            : 'widget',
+            : st.specialist?.reason === 'callback'
+              ? 'widget_callback'
+              : 'widget',
       ),
       score: score.score,
       stage: score.stage,
@@ -8925,11 +8993,13 @@ export class ChatOrchestrator {
       const via = st.contact.phone
         ? tr(t.lang, 'by phone', 'por teléfono')
         : tr(t.lang, 'by email', 'por correo');
+      // The lead is queued for this store's CRM; it is not yet confirmed as received or
+      // picked up, so say "on its way", never "confirmed" or "someone has been notified".
       t.narration.push(
         tr(
           t.lang,
-          `Thanks, ${st.contact.firstName}. A specialist${store?.name ? ` from ${store.name}` : ''} will reach out shortly ${via}.`,
-          `Gracias, ${st.contact.firstName}. Un especialista${store?.name ? ` de ${store.name}` : ''} le contactará pronto ${via}.`,
+          `Thanks, ${st.contact.firstName}. Your request is on its way to ${store?.name ? `${store.name}'s` : 'the'} team, and they'll follow up ${via}.`,
+          `Gracias, ${st.contact.firstName}. Su solicitud va en camino al equipo${store?.name ? ` de ${store.name}` : ''}, y le darán seguimiento ${via}.`,
         ),
       );
       t.lockReply = true;
@@ -9420,6 +9490,7 @@ export class ChatOrchestrator {
       this.emitStatus(t, 'composing');
       const res = await this.composer.compose({
         message: t.message,
+        teamReachable: t.teamReachable,
         transcript,
         memory: this.memorySummary(t),
         draft,
@@ -9507,6 +9578,18 @@ export class ChatOrchestrator {
       reply = `${reply} ${tr(t.lang, '(Simulated demo inventory, not live stock.)', '(Inventario simulado de demostración, no existencias reales.)')}`;
       segments = [reply];
     }
+    // Listed vAuto units (no availability field from the vendor) are never called in stock or
+    // available, whichever lane wrote the text; the store confirms availability.
+    if (
+      vautoListingOnly() &&
+      t.vehicles?.some((v) => v.status === 'PENDING_RECONCILIATION')
+    ) {
+      const listed = listedWording(reply, t.lang === 'es' ? 'es' : 'en');
+      if (listed !== reply) {
+        reply = listed;
+        segments = [reply];
+      }
+    }
     // The tools write English or Spanish. A customer writing in another script gets the same
     // reply in their language; numbers and status words must survive or the original is sent.
     if (
@@ -9544,7 +9627,7 @@ export class ChatOrchestrator {
         const inferred = offerFor({ key: 'none', text: asked, priority: 9 });
         // A model-written "want someone to reach out?" is not an offer we can keep with no receiver.
         const kind =
-          inferred === 'handoff' && !handoffReceiver() ? 'other' : inferred;
+          inferred === 'handoff' && !t.teamReachable ? 'other' : inferred;
         if (kind !== 'other' || !st.lastOffer)
           st.lastOffer = {
             kind,

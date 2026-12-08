@@ -1,5 +1,6 @@
 import {
   customerInventoryFreshness,
+  customerStatusClause,
   OTHER_INVENTORY_SOURCES,
   VAUTO_SFTP_SOURCE,
   vautoAgeLimitMs,
@@ -195,14 +196,11 @@ export class InventoryEngine {
       InventoryEngine.ownerScope(c.tenantId),
       InventoryEngine.liveOnly(),
       customerInventoryFreshness(),
-      {
-        status: {
-          in:
-            c.includeInTransit === false
-              ? ['AVAILABLE']
-              : ['AVAILABLE', 'IN_TRANSIT'],
-        },
-      },
+      customerStatusClause(
+        c.includeInTransit === false
+          ? ['AVAILABLE']
+          : ['AVAILABLE', 'IN_TRANSIT'],
+      ),
     ];
     if (InventoryEngine.groupRead(c.tenantId)) {
       // group-site read: each rooftop's own locations are already in the member clause

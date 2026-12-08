@@ -44,7 +44,7 @@ describe('specialist lead: natural contact collection', () => {
           })
         : [];
     };
-    return { say, leads };
+    return { say, leads, cid: () => cid };
   };
 
   beforeAll(async () => {
@@ -75,7 +75,7 @@ describe('specialist lead: natural contact collection', () => {
 
     const r4 = await c.say('312-555-0142');
     expect(r4.reply).toMatch(
-      /Thanks, Maria\. A specialist.* will reach out shortly by phone\./,
+      /Thanks, Maria\. Your request is on its way to .*team, and they'll follow up by phone\./,
     );
     expect(r4.reply).not.toMatch(/confirmed|sent|booked/i);
     const leads = await c.leads();
@@ -88,8 +88,42 @@ describe('specialist lead: natural contact collection', () => {
 
     // Later turns never create a second lead or repeat the promise.
     const r5 = await c.say('thanks!');
-    expect(r5.reply).not.toMatch(/will reach out shortly/i);
+    expect(r5.reply).not.toMatch(/on its way to/i);
     expect(await c.leads()).toHaveLength(1);
+  });
+
+  it('callback request is marked as a callback on the lead', async () => {
+    const c = chat();
+    await c.say('Can someone call me back?');
+    await c.say('Lena Park');
+    await c.say('312-555-0190');
+    const leads = await c.leads();
+    expect(leads).toHaveLength(1);
+    expect(leads[0].source).toBe('widget_callback');
+  });
+
+  it('"talk to a person" with no CRM webhook goes to the store as a lead, not an unwatched escalation', async () => {
+    delete process.env.CRM_WEBHOOK_URL;
+    const c = chat();
+    const r1 = await c.say('can I talk to a person?');
+    expect(r1.reply).not.toMatch(/can.t reach the team from this chat yet/i);
+    expect(r1.reply).toMatch(/name/i);
+    await c.say('Omar Haddad');
+    const done = await c.say('omar.haddad@example.com');
+    expect(done.reply).toMatch(
+      /on its way to .*team, and they'll follow up by email/i,
+    );
+    expect(done.reply).not.toMatch(/confirmed|picked it up|connected you/i);
+    expect(await c.leads()).toHaveLength(1);
+    const conv = await ctx.prisma.conversation.findFirstOrThrow({
+      where: { tenantId: d.tenantId, externalKey: c.cid() },
+      select: { id: true },
+    });
+    const rows = await ctx.prisma.escalation.findMany({
+      where: { conversationId: conv.id },
+      select: { reason: true },
+    });
+    expect(rows).toEqual([]);
   });
 
   it('name and email in one reply: still asks the last name once, then creates the lead', async () => {
@@ -99,7 +133,9 @@ describe('specialist lead: natural contact collection', () => {
     expect(r.reply).toMatch(/last name/i);
     expect(await c.leads()).toHaveLength(0);
     const r2 = await c.say('Lee');
-    expect(r2.reply).toMatch(/will reach out shortly by email/i);
+    expect(r2.reply).toMatch(
+      /on its way to .*team, and they'll follow up by email/i,
+    );
     const leads = await c.leads();
     expect(leads).toHaveLength(1);
     expect(leads[0]).toMatchObject({
@@ -115,7 +151,9 @@ describe('specialist lead: natural contact collection', () => {
     await c.say('Pat');
     const r = await c.say("I'd rather not say, my number is 312-555-0177");
     expect(r.reply).not.toMatch(/last name/i);
-    expect(r.reply).toMatch(/will reach out shortly by phone/i);
+    expect(r.reply).toMatch(
+      /on its way to .*team, and they'll follow up by phone/i,
+    );
     const leads = await c.leads();
     expect(leads).toHaveLength(1);
     expect(leads[0].lastName).toBeNull();
@@ -137,7 +175,9 @@ describe('specialist lead: natural contact collection', () => {
     if (!/phone number or email/i.test(r.reply))
       throw new Error(log.join('\n---\n'));
     const done = await say('alex.rivera@example.com');
-    expect(done.reply).toMatch(/will reach out shortly by email/i);
+    expect(done.reply).toMatch(
+      /on its way to .*team, and they'll follow up by email/i,
+    );
     const leads = await c.leads();
     expect(leads).toHaveLength(1);
     expect(leads[0]).toMatchObject({
