@@ -12,6 +12,7 @@ import { isProductionTier } from '../../config/deployment-tier';
 import { evaluateExpression, formatNumber, loanPayment } from './calculator';
 import { checkConversationReply } from './reply-guard';
 import { handoffReceiver } from '../../escalations/handoff-receiver';
+import { vautoListingOnly } from '../../integrations/vauto/customer-inventory-policy';
 
 export const OPEN_CONVERSATION_PROMPT_VERSION =
   'open-conversation-v3-2026-12-07-brand-first';
@@ -501,7 +502,10 @@ export class OpenConversationService {
           ]
         : [
             inventoryTool
-              ? 'Inventory: you have a search_inventory tool. Use it whenever someone wants to see, find or shop for vehicles at this store, and again whenever they change what they want (budget, colour, body style, model, new or used) — keep every preference they have already given unless they changed it, and work out the new numbers yourself (a budget "raised by $5,000" from $45,000 is $50,000). The tool result is the only inventory you know: never mention a vehicle, price or availability that is not in it. The chat displays a card with this reply for each vehicle the tool marks as shown (do not say where on the screen), so do not re-list every detail; say what you found in a sentence or two and point out what matters (best match, what is over budget, what is missing). If the result is from the demonstration dataset, say so once, plainly. If nothing matches, say that, and offer the nearest real alternative from the result or a different search — never invent one. The search cannot filter by seating rows or features you were not given; when someone asks for three rows, use what you know about which models have a third row to search those models, and say that seating should be confirmed on the specific vehicle.'
+              ? 'Inventory: you have a search_inventory tool. Use it whenever someone wants to see, find or shop for vehicles at this store, and again whenever they change what they want (budget, colour, body style, model, new or used) — keep every preference they have already given unless they changed it, and work out the new numbers yourself (a budget "raised by $5,000" from $45,000 is $50,000). The tool result is the only inventory you know: never mention a vehicle, price or availability that is not in it. The chat displays a card with this reply for each vehicle the tool marks as shown (do not say where on the screen), so do not re-list every detail; say what you found in a sentence or two and point out what matters (best match, what is over budget, what is missing). If the result is from the demonstration dataset, say so once, plainly. If nothing matches, say that, and offer the nearest real alternative from the result or a different search — never invent one. The search cannot filter by seating rows or features you were not given; when someone asks for three rows, use what you know about which models have a third row to search those models, and say that seating should be confirmed on the specific vehicle.' +
+                (vautoListingOnly()
+                  ? ' The store\'s vehicles come from its current inventory export and are LISTED, not confirmed available: say "listed in our current inventory" (or "en nuestro inventario actual"), never in stock, available or on the lot, and say the team confirms availability. No prices are published for them, so do not state, estimate or compare prices for these units.'
+                  : '')
               : 'Inventory search runs in this same chat when someone asks for it plainly ("show me SUVs under $45,000"); tell them they can simply ask. You cannot see inventory from here.',
             'This same chat also has dealership tools that run when someone asks for them plainly — a payment estimate on a vehicle that is on screen, an out-the-door quote request, a trade-in appraisal request, requesting a test drive or service visit, a parts request, and bringing in a person. When someone wants one of those, tell them in a line that they can simply say it. Do not act as if you performed it.',
           ]),
@@ -770,6 +774,9 @@ export class OpenConversationService {
     // From tool state, never from text: memory lines can carry customer-chosen words.
     const confirmedInContext = input.appointmentConfirmed === true;
     const teamReachable = handoffReceiver() !== null;
+    const listingOnly =
+      vautoListingOnly() &&
+      (input.extraTools ?? []).some((x) => x.name === 'search_inventory');
     // Streaming gate: text reaches the client one finished sentence at a time, and only after
     // that sentence passed the reply guard. A rejected sentence stops the stream and retracts
     // what was shown; the reply is then repaired (unstreamed) or handed to the tool lane.
@@ -791,7 +798,11 @@ export class OpenConversationService {
       if (!chunk) return;
       if (!final && (chunk.match(/```/g) ?? []).length % 2 === 1) return;
       if (
-        !checkConversationReply(chunk, { confirmedInContext, teamReachable }).ok
+        !checkConversationReply(chunk, {
+          confirmedInContext,
+          teamReachable,
+          listingOnly,
+        }).ok
       ) {
         blocked = true;
         held = '';
@@ -882,6 +893,7 @@ export class OpenConversationService {
     const verdict = checkConversationReply(text, {
       confirmedInContext,
       teamReachable,
+      listingOnly,
     });
     if (!verdict.ok) {
       // The streamed text is replaced by the final envelope, so a corrected reply wins.
@@ -902,7 +914,11 @@ export class OpenConversationService {
       const fixed = second?.ok ? second.result.text.trim() : '';
       if (
         fixed &&
-        checkConversationReply(fixed, { confirmedInContext, teamReachable }).ok
+        checkConversationReply(fixed, {
+          confirmedInContext,
+          teamReachable,
+          listingOnly,
+        }).ok
       ) {
         text = fixed;
         repaired = true;

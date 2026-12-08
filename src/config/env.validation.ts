@@ -149,6 +149,13 @@ export const envValidationSchema = Joi.object({
   AMQUR_VAUTO_PUBLISH_AVAILABILITY: Joi.string()
     .valid('true', 'false')
     .default('false'),
+  /**
+   * Listed mode: show fresh vAuto units as "listed in current inventory", never available.
+   * Needs AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES. Owner-approved 2026-12-08.
+   */
+  AMQUR_VAUTO_PUBLISH_LISTED: Joi.string()
+    .valid('true', 'false')
+    .default('false'),
   AMQUR_VAUTO_SFTP_HOST: Joi.string().hostname().optional().allow(''),
   AMQUR_VAUTO_SFTP_PORT: Joi.number().integer().min(1).max(65535).optional(),
   AMQUR_VAUTO_SFTP_USER: Joi.string().optional().allow(''),

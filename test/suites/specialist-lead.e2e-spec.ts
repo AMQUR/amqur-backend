@@ -110,7 +110,9 @@ describe('specialist lead: natural contact collection', () => {
     expect(r1.reply).toMatch(/name/i);
     await c.say('Omar Haddad');
     const done = await c.say('omar.haddad@example.com');
-    expect(done.reply).toMatch(/on its way to .*team, and they'll follow up by email/i);
+    expect(done.reply).toMatch(
+      /on its way to .*team, and they'll follow up by email/i,
+    );
     expect(done.reply).not.toMatch(/confirmed|picked it up|connected you/i);
     expect(await c.leads()).toHaveLength(1);
     const conv = await ctx.prisma.conversation.findFirstOrThrow({
@@ -131,7 +133,9 @@ describe('specialist lead: natural contact collection', () => {
     expect(r.reply).toMatch(/last name/i);
     expect(await c.leads()).toHaveLength(0);
     const r2 = await c.say('Lee');
-    expect(r2.reply).toMatch(/on its way to .*team, and they'll follow up by email/i);
+    expect(r2.reply).toMatch(
+      /on its way to .*team, and they'll follow up by email/i,
+    );
     const leads = await c.leads();
     expect(leads).toHaveLength(1);
     expect(leads[0]).toMatchObject({
@@ -147,7 +151,9 @@ describe('specialist lead: natural contact collection', () => {
     await c.say('Pat');
     const r = await c.say("I'd rather not say, my number is 312-555-0177");
     expect(r.reply).not.toMatch(/last name/i);
-    expect(r.reply).toMatch(/on its way to .*team, and they'll follow up by phone/i);
+    expect(r.reply).toMatch(
+      /on its way to .*team, and they'll follow up by phone/i,
+    );
     const leads = await c.leads();
     expect(leads).toHaveLength(1);
     expect(leads[0].lastName).toBeNull();
@@ -169,7 +175,9 @@ describe('specialist lead: natural contact collection', () => {
     if (!/phone number or email/i.test(r.reply))
       throw new Error(log.join('\n---\n'));
     const done = await say('alex.rivera@example.com');
-    expect(done.reply).toMatch(/on its way to .*team, and they'll follow up by email/i);
+    expect(done.reply).toMatch(
+      /on its way to .*team, and they'll follow up by email/i,
+    );
     const leads = await c.leads();
     expect(leads).toHaveLength(1);
     expect(leads[0]).toMatchObject({

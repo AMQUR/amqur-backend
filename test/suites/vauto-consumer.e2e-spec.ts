@@ -209,6 +209,32 @@ describe('vAuto catalog HTTP and customer inventory reads (Postgres)', () => {
       await engine.getVehicleByVin(alpha.tenant.id, STOCK.otherTenant),
     ).toBeNull();
   });
+  it('listed mode: fresh pending units are listed for their own store only, without price or photos', async () => {
+    process.env.AMQUR_VAUTO_PUBLISH_AVAILABILITY = 'false';
+    process.env.AMQUR_VAUTO_PUBLISH_LISTED = 'true';
+    try {
+      const engine = ctx.app.get(InventoryEngine);
+      const rows = await engine.searchVehicles({
+        tenantId: alpha.tenant.id,
+        locationId: alpha.location.id,
+        model: 'Wrangler',
+      });
+      expect(rows.map((r) => r.vin)).toEqual([STOCK.pending]);
+      expect(rows[0]).toMatchObject({ status: 'PENDING_RECONCILIATION' });
+      expect(rows[0].price).toBeUndefined();
+      expect(rows[0].photos).toEqual([]);
+      expect(
+        await engine.getVehicleByVin(alpha.tenant.id, STOCK.stale),
+      ).toBeNull();
+      expect(
+        await engine.getVehicleByVin(beta.tenant.id, STOCK.pending),
+      ).toBeNull();
+    } finally {
+      process.env.AMQUR_VAUTO_PUBLISH_AVAILABILITY = 'true';
+      delete process.env.AMQUR_VAUTO_PUBLISH_LISTED;
+    }
+  });
+
   it('applies customer eligibility when saving a vAuto vehicle', async () => {
     const saved = ctx.app.get(SavedVehiclesService);
     const scope = {

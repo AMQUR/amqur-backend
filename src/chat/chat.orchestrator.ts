@@ -44,6 +44,10 @@ import {
 } from '../locations/store-hours.service';
 import { EscalationsService } from '../escalations/escalations.service';
 import { handoffReceiver } from '../escalations/handoff-receiver';
+import {
+  listedWording,
+  vautoListingOnly,
+} from '../integrations/vauto/customer-inventory-policy';
 import { LeadsService } from '../leads/leads.service';
 import { LeadSignal, scoreJourney } from '../leads/lead-scoring';
 import {
@@ -1750,12 +1754,34 @@ export class ChatOrchestrator {
           'Checking inventory',
           'Revisando inventario',
         );
-        const found = await this.inventory.searchVehicles({
+        let found = await this.inventory.searchVehicles({
           tenantId: t.tenantId,
           locationId: t.locationId,
           ...criteria,
           limit: 24,
         });
+        // Listed units carry no published price, so a budget filter would silently hide every
+        // one of them. Show the listed units that match everything else and say the price is
+        // not published, instead of claiming nothing fits the budget.
+        let priceUnpublished = false;
+        if (
+          !found.length &&
+          vautoListingOnly() &&
+          process.env.AMQUR_VAUTO_PUBLISH_PRICES !== 'true' &&
+          (criteria.maxPrice !== undefined ||
+            criteria.sortBy === 'price_asc' ||
+            criteria.sortBy === 'price_desc')
+        ) {
+          found = await this.inventory.searchVehicles({
+            tenantId: t.tenantId,
+            locationId: t.locationId,
+            ...criteria,
+            maxPrice: undefined,
+            sortBy: undefined,
+            limit: 24,
+          });
+          priceUnpublished = found.length > 0;
+        }
         t.toolCount += 1;
         t.sources.add('inventory_db');
         this.signal(t, 'inventory_search');
@@ -1796,6 +1822,12 @@ export class ChatOrchestrator {
             ? 'DEMONSTRATION dataset (simulated vehicles, not live dealership stock)'
             : 'dealership inventory feed',
           totalMatches: found.length,
+          ...(priceUnpublished
+            ? {
+                priceFilter:
+                  'NOT APPLIED: these listed units have no published price, so none can be confirmed under the budget or sorted by price. Say so plainly; the store gives the price.',
+              }
+            : {}),
           cardsShownToCustomer: shown.length,
           vehicles: found.slice(0, 12).map((v, i) => ({
             shownAsCard: i < shown.length,
@@ -1810,10 +1842,15 @@ export class ChatOrchestrator {
             condition: v.condition,
             mileage: v.mileage,
             price: v.price ?? null,
-            status: v.status,
+            status:
+              v.status === 'PENDING_RECONCILIATION'
+                ? `LISTED in the store's current inventory as of ${v.lastSeenAt ?? 'the latest export'} (not confirmed available)`
+                : v.status,
             stock: v.stock ?? null,
           })),
-          note: 'Prices are listed prices before taxes and fees unless the store states otherwise. Availability must be confirmed by the store.',
+          note: vautoListingOnly()
+            ? 'These vehicles are LISTED in the store\'s current inventory export. Say they are listed ("listed in our current inventory"), never that they are in stock, available or on the lot; the store confirms availability. No price is published for these units: do not state or estimate one.'
+            : 'Prices are listed prices before taxes and fees unless the store states otherwise. Availability must be confirmed by the store.',
         });
       },
     };
@@ -9532,6 +9569,18 @@ export class ChatOrchestrator {
     ) {
       reply = `${reply} ${tr(t.lang, '(Simulated demo inventory, not live stock.)', '(Inventario simulado de demostración, no existencias reales.)')}`;
       segments = [reply];
+    }
+    // Listed vAuto units (no availability field from the vendor) are never called in stock or
+    // available, whichever lane wrote the text; the store confirms availability.
+    if (
+      vautoListingOnly() &&
+      t.vehicles?.some((v) => v.status === 'PENDING_RECONCILIATION')
+    ) {
+      const listed = listedWording(reply, t.lang === 'es' ? 'es' : 'en');
+      if (listed !== reply) {
+        reply = listed;
+        segments = [reply];
+      }
     }
     // The tools write English or Spanish. A customer writing in another script gets the same
     // reply in their language; numbers and status words must survive or the original is sent.
