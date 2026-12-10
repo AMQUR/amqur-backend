@@ -27,7 +27,18 @@ import {
   validateCreditConfig,
 } from '../finance/credit-application.service';
 import { urlLooksSensitive } from '../finance/credit-destination';
-import { listChannelAdapterStatuses } from '../messaging/channel-adapters';
+import {
+  getChannelAdapter,
+  listChannelAdapterStatuses,
+} from '../messaging/channel-adapters';
+import { DisabledVoiceProvider } from '../integrations/voice/voice.provider';
+import {
+  exceptConversations,
+  exceptOfConversations,
+  findSyntheticTraffic,
+  NO_SYNTHETIC,
+  SYNTHETIC_FLAG,
+} from './synthetic-traffic';
 
 /** Staff-safe view of the customer-facing credit-link state (never the URL/token). */
 function publicCreditView(r: CreditLinkResolution) {
@@ -1444,10 +1455,22 @@ export class OperationsService {
     };
   }
 
-  async overview(scope: Scope) {
+  async overview(scope: Scope, opts: { includeSynthetic?: boolean } = {}) {
     const base = { tenantId: scope.tenantId, ...this.loc(scope) };
     const since = new Date(Date.now() - 7 * 86_400_000);
-    const dayStart = new Date(Date.now() - 24 * 3600_000);
+    // Test traffic is left out of engagement/outcome/AI-quality counts unless asked for.
+    // Work queues ("attention") are never filtered: an open item is an open item.
+    const excludeSynthetic = !opts.includeSynthetic;
+    const synthetic = excludeSynthetic
+      ? await findSyntheticTraffic(this.prisma, scope.tenantId, since)
+      : NO_SYNTHETIC;
+    const eventsWhere = { ...base, occurredAt: { gte: since } };
+    // A miss is an inventory answer that found nothing (`inventory_result` with count 0).
+    const zeroResult = {
+      ...eventsWhere,
+      eventType: 'inventory_result',
+      properties: { path: ['count'], equals: 0 },
+    };
     const [
       convos7d,
       leads7d,
@@ -1464,11 +1487,24 @@ export class OperationsService {
       vehicleCounts,
       events,
       replyFeedback,
+      zeroInventoryResults,
+      syntheticEvents,
+      syntheticZeroResults,
     ] = await Promise.all([
       this.prisma.conversation.count({
-        where: { ...base, createdAt: { gte: since } },
+        where: {
+          ...base,
+          createdAt: { gte: since },
+          ...exceptConversations(synthetic),
+        },
       }),
-      this.prisma.lead.count({ where: { ...base, createdAt: { gte: since } } }),
+      this.prisma.lead.count({
+        where: {
+          ...base,
+          createdAt: { gte: since },
+          ...exceptOfConversations(synthetic),
+        },
+      }),
       this.prisma.lead.count({
         where: { ...base, stage: 'HOT', status: { in: ['OPEN', 'CONTACTED'] } },
       }),
@@ -1517,7 +1553,7 @@ export class OperationsService {
       }),
       this.prisma.analyticsEvent.groupBy({
         by: ['eventType'],
-        where: { ...base, occurredAt: { gte: since } },
+        where: eventsWhere,
         _count: { _all: true },
       }),
       this.prisma.analyticsEvent.findMany({
@@ -1529,10 +1565,35 @@ export class OperationsService {
         select: { properties: true },
         take: 500,
       }),
+      this.prisma.analyticsEvent.count({ where: zeroResult }),
+      // Positive matches, subtracted below: a negated JSON filter would also drop every event
+      // that has no `synthetic` key at all.
+      excludeSynthetic
+        ? this.prisma.analyticsEvent.groupBy({
+            by: ['eventType'],
+            where: { ...eventsWhere, properties: SYNTHETIC_FLAG },
+            _count: { _all: true },
+          })
+        : [],
+      excludeSynthetic
+        ? this.prisma.analyticsEvent.count({
+            where: {
+              ...eventsWhere,
+              eventType: 'inventory_result',
+              AND: [
+                { properties: { path: ['count'], equals: 0 } },
+                { properties: SYNTHETIC_FLAG },
+              ],
+            },
+          })
+        : 0,
     ]);
-    const ev = Object.fromEntries(
+    const ev: Record<string, number> = Object.fromEntries(
       events.map((e) => [e.eventType, e._count._all]),
     );
+    for (const e of syntheticEvents)
+      if (ev[e.eventType] !== undefined)
+        ev[e.eventType] = Math.max(0, ev[e.eventType] - e._count._all);
     const feedbackByLabel: Record<string, number> = {};
     for (const row of replyFeedback) {
       const label =
@@ -1546,6 +1607,7 @@ export class OperationsService {
     const good = feedbackByLabel.good_reply ?? 0;
     return {
       window: '7d',
+      syntheticExcluded: excludeSynthetic,
       engagement: {
         conversations: convos7d,
         conversationStarts: ev.conversation_start ?? 0,
@@ -1570,9 +1632,13 @@ export class OperationsService {
         financeOpen,
         tradesOpen,
         sourceConflicts: conflicts,
+        /** SourceConflict has no rooftop column: this count covers the whole tenant. */
+        sourceConflictsScope: 'tenant' as const,
       },
       technical: {
         outbox: outboxStats,
+        /** OutboxEvent has no rooftop column: these counts cover the whole tenant. */
+        outboxScope: 'tenant' as const,
         inventory: {
           freshness: Object.fromEntries(
             vehicleCounts.map((v) => [v.freshnessState, v._count._all]),
@@ -1591,7 +1657,10 @@ export class OperationsService {
         llm: await this.llm.health(),
       },
       aiQuality: {
-        inventoryMisses: ev.zero_inventory_results ?? ev.inventory_result ?? 0,
+        inventoryMisses: Math.max(
+          0,
+          zeroInventoryResults - syntheticZeroResults,
+        ),
         knowledgeMisses: ev.knowledge_miss ?? 0,
         replyFeedback: {
           total: feedbackTotal,
@@ -1608,7 +1677,7 @@ export class OperationsService {
           byLabel: feedbackByLabel,
         },
       },
-      since: dayStart.toISOString(),
+      since: since.toISOString(),
       lifecycle: await this.customerLifecycle(scope),
     };
   }
@@ -1890,7 +1959,13 @@ export class OperationsService {
 
   async integrations(scope: Scope) {
     const conns = await this.prisma.integrationConnection.findMany({
-      where: { tenantId: scope.tenantId },
+      // A rooftop view shows that rooftop's connections plus the tenant-wide ones it inherits.
+      where: {
+        tenantId: scope.tenantId,
+        ...(scope.locationId
+          ? { OR: [{ locationId: scope.locationId }, { locationId: null }] }
+          : {}),
+      },
       select: {
         id: true,
         provider: true,
@@ -1908,6 +1983,22 @@ export class OperationsService {
         secrets: { select: { id: true } },
       },
     });
+    // "configured" = an enabled, live-ready connection with a stored credential, which is what
+    // the sender itself requires. It is not proof that a message was ever delivered.
+    const liveTwilio = (capability: string) =>
+      conns.some(
+        (c) =>
+          c.provider === 'TWILIO' &&
+          c.capability === capability &&
+          c.enabled &&
+          c.liveReady &&
+          c.secrets.length > 0,
+      );
+    const providerStatus = (ready: boolean) =>
+      ready
+        ? ('configured' as const)
+        : ('awaiting_provider_configuration' as const);
+    const emailAdapter: string = getChannelAdapter('EMAIL').status;
     const tekionHealth = await this.tekion.healthCheck();
     const tekionGate = await this.crm.tekionGate(
       scope.tenantId,
@@ -1964,9 +2055,11 @@ export class OperationsService {
         credentialConfigured: c.secrets.length > 0,
       })),
       messaging: {
-        sms: 'awaiting_provider_configuration',
-        email: 'awaiting_provider_configuration',
-        voice: 'awaiting_provider_configuration',
+        sms: providerStatus(liveTwilio('messaging')),
+        email: providerStatus(emailAdapter !== 'not_connected'),
+        voice: providerStatus(
+          liveTwilio('voice') && new DisabledVoiceProvider().isLiveConfigured(),
+        ),
         /** Honest omnichannel adapter status — never implies live delivery. */
         channels: listChannelAdapterStatuses(),
       },
@@ -1989,6 +2082,37 @@ export class OperationsService {
         note: 'Webhook intake stores signed leadgen events in WebhookInbox only. Materializer is fail-closed (no invented PII); META_GRAPH_ACCESS_TOKEN is required to fetch full field_data from Graph.',
       },
     };
+  }
+
+  /**
+   * Latest lead delivery per lead (most recent 500 leads with a delivery) for the Leads list.
+   * Status only — `ACCEPTED` here means the mail provider took it, not that a CRM has the lead.
+   */
+  async leadDeliveryStatus(scope: Scope) {
+    const rows = await this.prisma.leadDelivery.findMany({
+      where: { tenantId: scope.tenantId, ...this.loc(scope) },
+      distinct: ['leadId'],
+      orderBy: { createdAt: 'desc' },
+      take: 500,
+      select: {
+        id: true,
+        leadId: true,
+        status: true,
+        deliveryMode: true,
+        createdAt: true,
+      },
+    });
+    return Object.fromEntries(
+      rows.map((r) => [
+        r.leadId,
+        {
+          deliveryId: r.id,
+          status: r.status,
+          deliveryMode: r.deliveryMode,
+          at: r.createdAt,
+        },
+      ]),
+    );
   }
 
   async deadLetters(scope: Scope) {

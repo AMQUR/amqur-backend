@@ -1037,3 +1037,290 @@ describe('OperationsService inbox appointment priority wording', () => {
     });
   });
 });
+
+/** Every model method answers "nothing" unless a test overrides it. */
+function emptyPrisma(over: Record<string, Record<string, jest.Mock>> = {}) {
+  const model = (name: string) => ({
+    count: jest.fn().mockResolvedValue(0),
+    findMany: jest.fn().mockResolvedValue([]),
+    groupBy: jest.fn().mockResolvedValue([]),
+    ...(over[name] ?? {}),
+  });
+  return {
+    conversation: model('conversation'),
+    lead: model('lead'),
+    appointment: model('appointment'),
+    escalation: model('escalation'),
+    partsInquiry: model('partsInquiry'),
+    financeRequest: model('financeRequest'),
+    tradeRequest: model('tradeRequest'),
+    sourceConflict: model('sourceConflict'),
+    inventoryImportRun: model('inventoryImportRun'),
+    vehicle: model('vehicle'),
+    analyticsEvent: model('analyticsEvent'),
+    integrationConnection: model('integrationConnection'),
+    webhookInbox: model('webhookInbox'),
+    leadDelivery: model('leadDelivery'),
+  };
+}
+
+function overviewService(prisma: ReturnType<typeof emptyPrisma>) {
+  const deps = [
+    prisma,
+    { stats: jest.fn().mockResolvedValue({ DEAD: 1 }) },
+    { tekionGate: jest.fn().mockResolvedValue({ allowed: false }) },
+    { health: jest.fn().mockResolvedValue([]) },
+    {
+      healthCheck: jest.fn().mockResolvedValue({ status: 'x', detail: 'y' }),
+      capabilities: () => ({}),
+    },
+    {},
+    {},
+    { operatorStatus: () => ({ feedSourceCount: 10 }) },
+  ] as unknown as ConstructorParameters<typeof OperationsService>;
+  const svc = new OperationsService(...deps);
+  jest
+    .spyOn(svc, 'customerLifecycle')
+    .mockResolvedValue({} as Awaited<ReturnType<typeof svc.customerLifecycle>>);
+  return svc;
+}
+
+describe('OperationsService.overview metrics', () => {
+  const scope = { tenantId: 't1', locationId: 'l1' };
+
+  it('counts only zero-result inventory answers as misses, not every inventory answer', async () => {
+    const prisma = emptyPrisma({
+      analyticsEvent: {
+        // 40 inventory answers in the window; 3 of them found nothing.
+        groupBy: jest
+          .fn()
+          .mockResolvedValue([
+            { eventType: 'inventory_result', _count: { _all: 40 } },
+          ]),
+        count: jest.fn(async (args: { where: { AND?: unknown } }) =>
+          args.where.AND ? 0 : 3,
+        ),
+      },
+    });
+    const out = await overviewService(prisma).overview(scope);
+    expect(out.aiQuality.inventoryMisses).toBe(3);
+    expect(prisma.analyticsEvent.count.mock.calls[0][0].where).toMatchObject({
+      tenantId: 't1',
+      locationId: 'l1',
+      eventType: 'inventory_result',
+      properties: { path: ['count'], equals: 0 },
+    });
+  });
+
+  it('labels the window it actually queried: 7 days, with a matching since', async () => {
+    const before = Date.now();
+    const prisma = emptyPrisma();
+    const out = await overviewService(prisma).overview(scope);
+    expect(out.window).toBe('7d');
+    const since = Date.parse(out.since);
+    expect(before - since).toBeGreaterThanOrEqual(7 * 86_400_000 - 5_000);
+    expect(before - since).toBeLessThanOrEqual(7 * 86_400_000 + 5_000);
+    const queried = prisma.conversation.count.mock.calls[0][0].where.createdAt
+      .gte as Date;
+    expect(queried.toISOString()).toBe(out.since);
+  });
+
+  it('says which numbers stay tenant-wide when a rooftop is selected', async () => {
+    const out = await overviewService(emptyPrisma()).overview(scope);
+    expect(out.attention.sourceConflictsScope).toBe('tenant');
+    expect(out.technical.outboxScope).toBe('tenant');
+  });
+
+  it('leaves synthetic conversations, their leads and synthetic events out by default', async () => {
+    const prisma = emptyPrisma({
+      conversation: {
+        count: jest.fn().mockResolvedValue(9),
+        findMany: jest.fn().mockResolvedValue([{ id: 'c-syn' }]),
+      },
+      lead: {
+        count: jest.fn().mockResolvedValue(4),
+        findMany: jest.fn().mockResolvedValue([{ id: 'lead-syn' }]),
+      },
+      analyticsEvent: {
+        groupBy: jest.fn(async (args: { where: { properties?: unknown } }) =>
+          args.where.properties
+            ? [{ eventType: 'message_sent', _count: { _all: 6 } }]
+            : [{ eventType: 'message_sent', _count: { _all: 20 } }],
+        ),
+        count: jest.fn(async (args: { where: { AND?: unknown } }) =>
+          args.where.AND ? 1 : 5,
+        ),
+      },
+    });
+    const out = await overviewService(prisma).overview(scope);
+    expect(out.syntheticExcluded).toBe(true);
+    expect(out.engagement.messages).toBe(14);
+    expect(out.aiQuality.inventoryMisses).toBe(4);
+    expect(prisma.conversation.findMany.mock.calls[0][0].where).toMatchObject({
+      tenantId: 't1',
+      state: { path: ['synthetic'], equals: true },
+    });
+    expect(prisma.conversation.count.mock.calls[0][0].where).toMatchObject({
+      id: { notIn: ['c-syn'] },
+    });
+    // A lead with no conversation is real traffic and must stay counted.
+    expect(prisma.lead.count.mock.calls[0][0].where).toMatchObject({
+      AND: [
+        {
+          OR: [
+            { conversationId: null },
+            { conversationId: { notIn: ['c-syn'] } },
+          ],
+        },
+      ],
+    });
+  });
+
+  it('includeSynthetic counts everything and does no extra lookups', async () => {
+    const prisma = emptyPrisma({
+      analyticsEvent: {
+        groupBy: jest
+          .fn()
+          .mockResolvedValue([
+            { eventType: 'message_sent', _count: { _all: 20 } },
+          ]),
+        count: jest.fn().mockResolvedValue(5),
+      },
+    });
+    const out = await overviewService(prisma).overview(scope, {
+      includeSynthetic: true,
+    });
+    expect(out.syntheticExcluded).toBe(false);
+    expect(out.engagement.messages).toBe(20);
+    expect(prisma.conversation.findMany).not.toHaveBeenCalled();
+    expect(prisma.analyticsEvent.groupBy).toHaveBeenCalledTimes(1);
+    expect(prisma.analyticsEvent.count).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('OperationsService.integrations', () => {
+  const conn = (o: Record<string, unknown>) => ({
+    id: 'c',
+    provider: 'TWILIO',
+    capability: 'messaging',
+    enabled: true,
+    liveReady: true,
+    healthStatus: 'HEALTHY',
+    lastSuccessAt: null,
+    lastError: null,
+    lastHealthAt: null,
+    syncCursor: null,
+    circuitOpenUntil: null,
+    locationId: null,
+    config: {},
+    secrets: [{ id: 's' }],
+    ...o,
+  });
+
+  it('reports SMS as awaiting configuration only when no live Twilio connection exists', async () => {
+    const none = await overviewService(emptyPrisma()).integrations({
+      tenantId: 't1',
+      locationId: null,
+    });
+    expect(none.messaging.sms).toBe('awaiting_provider_configuration');
+
+    const prisma = emptyPrisma({
+      integrationConnection: {
+        findMany: jest.fn().mockResolvedValue([conn({})]),
+      },
+    });
+    const live = await overviewService(prisma).integrations({
+      tenantId: 't1',
+      locationId: null,
+    });
+    expect(live.messaging.sms).toBe('configured');
+    // No customer email adapter and no live voice provider are wired: still honest.
+    expect(live.messaging.email).toBe('awaiting_provider_configuration');
+    expect(live.messaging.voice).toBe('awaiting_provider_configuration');
+  });
+
+  it('a connection that is disabled, not live-ready or has no credential is not "configured"', async () => {
+    for (const bad of [
+      { enabled: false },
+      { liveReady: false },
+      { secrets: [] },
+    ]) {
+      const prisma = emptyPrisma({
+        integrationConnection: {
+          findMany: jest.fn().mockResolvedValue([conn(bad)]),
+        },
+      });
+      const out = await overviewService(prisma).integrations({
+        tenantId: 't1',
+        locationId: null,
+      });
+      expect(out.messaging.sms).toBe('awaiting_provider_configuration');
+    }
+  });
+
+  it('shows only the selected rooftop’s connections plus tenant-wide ones', async () => {
+    const prisma = emptyPrisma();
+    await overviewService(prisma).integrations({
+      tenantId: 't1',
+      locationId: 'l1',
+    });
+    expect(
+      prisma.integrationConnection.findMany.mock.calls[0][0].where,
+    ).toEqual({
+      tenantId: 't1',
+      OR: [{ locationId: 'l1' }, { locationId: null }],
+    });
+    const all = emptyPrisma();
+    await overviewService(all).integrations({
+      tenantId: 't1',
+      locationId: null,
+    });
+    expect(all.integrationConnection.findMany.mock.calls[0][0].where).toEqual({
+      tenantId: 't1',
+    });
+  });
+});
+
+describe('OperationsService.leadDeliveryStatus', () => {
+  it('returns the latest delivery per lead with its real status, scoped to the caller', async () => {
+    const at = new Date('2026-12-09T10:00:00Z');
+    const prisma = emptyPrisma({
+      leadDelivery: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'd2',
+            leadId: 'lead-1',
+            status: 'ACCEPTED',
+            deliveryMode: 'live',
+            createdAt: at,
+          },
+          {
+            id: 'd3',
+            leadId: 'lead-2',
+            status: 'BLOCKED',
+            deliveryMode: null,
+            createdAt: at,
+          },
+        ]),
+      },
+    });
+    const out = await overviewService(prisma).leadDeliveryStatus({
+      tenantId: 't1',
+      locationId: 'l1',
+    });
+    expect(out).toEqual({
+      'lead-1': {
+        deliveryId: 'd2',
+        status: 'ACCEPTED',
+        deliveryMode: 'live',
+        at,
+      },
+      'lead-2': { deliveryId: 'd3', status: 'BLOCKED', deliveryMode: null, at },
+    });
+    expect(prisma.leadDelivery.findMany.mock.calls[0][0]).toMatchObject({
+      where: { tenantId: 't1', locationId: 'l1' },
+      distinct: ['leadId'],
+      orderBy: { createdAt: 'desc' },
+    });
+  });
+});

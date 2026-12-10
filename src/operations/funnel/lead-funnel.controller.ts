@@ -27,6 +27,7 @@ export class LeadFunnelController {
     @Query('days') days?: string,
     @Query('locationId') locationId?: string,
     @Query('tenantId') tenantId?: string,
+    @Query('includeSynthetic') includeSynthetic?: string,
   ) {
     assertStaffRole(user);
     return this.funnels.funnel(
@@ -35,6 +36,8 @@ export class LeadFunnelController {
         locationId: resolveLocationScope(user, locationId),
       },
       clampWindowDays(days),
+      new Date(),
+      { includeSynthetic: includeSynthetic === 'true' },
     );
   }
 }

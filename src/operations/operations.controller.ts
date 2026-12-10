@@ -300,8 +300,22 @@ export class OperationsController {
     @CurrentUser() u: AuthUser,
     @Query('tenantId') t?: string,
     @Query('locationId') l?: string,
+    @Query('includeSynthetic') includeSynthetic?: string,
   ) {
-    return this.ops.overview(this.scope(u, t, l));
+    return this.ops.overview(this.scope(u, t, l), {
+      includeSynthetic: includeSynthetic === 'true',
+    });
+  }
+
+  /** Latest lead-delivery status per lead, for the Leads list (status only, no contact data). */
+  @Roles(...STAFF)
+  @Get('leads/delivery-status')
+  leadDeliveryStatus(
+    @CurrentUser() u: AuthUser,
+    @Query('tenantId') t?: string,
+    @Query('locationId') l?: string,
+  ) {
+    return this.ops.leadDeliveryStatus(this.scope(u, t, l));
   }
 
   @Roles(...STAFF)
