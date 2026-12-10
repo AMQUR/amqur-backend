@@ -1,5 +1,5 @@
 import { Body, Controller, Param, Post, UseGuards } from '@nestjs/common';
-import { IsString, Length } from 'class-validator';
+import { IsOptional, IsString, Length } from 'class-validator';
 import { Throttle } from '@nestjs/throttler';
 import { AuthService } from './auth.service';
 import { LoginDto } from './dto/login.dto';
@@ -18,6 +18,10 @@ class MfaVerifyDto {
 }
 class MfaCodeDto {
   @IsString() @Length(6, 16) code!: string;
+}
+/** `code` = the CURRENT authenticator or recovery code; required only when already enrolled. */
+class MfaSetupDto {
+  @IsOptional() @IsString() @Length(6, 16) code?: string;
 }
 
 @Controller('auth')
@@ -63,9 +67,10 @@ export class AuthController {
 
   @UseGuards(RolesGuard)
   @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER', 'STAFF')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('mfa/setup')
-  setupMfa(@CurrentUser() user: AuthUser) {
-    return this.authService.setupMfa(user.sub);
+  setupMfa(@CurrentUser() user: AuthUser, @Body() dto: MfaSetupDto) {
+    return this.authService.setupMfa(user.sub, dto?.code);
   }
 
   @UseGuards(RolesGuard)
