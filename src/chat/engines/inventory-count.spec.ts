@@ -31,3 +31,41 @@ describe('InventoryEngine.countVehicles', () => {
     expect(count).not.toHaveBeenCalled();
   });
 });
+
+describe('InventoryEngine.conditionCounts', () => {
+  it('splits the full match set into new and used (certified counts as used)', async () => {
+    const count = jest.fn().mockResolvedValue(0);
+    const groupBy = jest.fn().mockResolvedValue([
+      { condition: 'new', _count: { _all: 2 } },
+      { condition: 'Used', _count: { _all: 2 } },
+      { condition: 'certified', _count: { _all: 1 } },
+      { condition: null, _count: { _all: 1 } },
+    ]);
+    const engine = new InventoryEngine({
+      vehicle: { count, groupBy },
+    } as unknown as PrismaService);
+    const c = { tenantId: 't1', model: 'Gladiator', condition: 'new' as const };
+    await expect(engine.conditionCounts(c)).resolves.toEqual({
+      new: 2,
+      used: 3,
+      other: 1,
+    });
+    // Same filter as the count, minus the condition itself.
+    await engine.countVehicles({ ...c, condition: undefined });
+    expect(groupBy.mock.calls[0][0].where).toEqual(
+      count.mock.calls[0][0].where,
+    );
+    expect(groupBy.mock.calls[0][0].by).toEqual(['condition']);
+  });
+
+  it('returns null when a post-query feature filter applies', async () => {
+    const groupBy = jest.fn();
+    const engine = new InventoryEngine({
+      vehicle: { groupBy },
+    } as unknown as PrismaService);
+    await expect(
+      engine.conditionCounts({ tenantId: 't1', features: ['sunroof'] }),
+    ).resolves.toBeNull();
+    expect(groupBy).not.toHaveBeenCalled();
+  });
+});

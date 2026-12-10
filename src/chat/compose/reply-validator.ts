@@ -12,6 +12,7 @@
  *     → "request"; a monthly amount → "estimate"; the credit app → "preview" when the draft
  *     said preview; an in-transit vehicle offered for a drive/pickup → "transit"
  *  5. no scores ("24-17") or forecasts presented as live unless live data was provided
+ *  6. a count is not replaced by a vague word ("5 Gladiators" → "several Gladiators")
  * Harmless wording changes never fail the check.
  */
 export type ValidationResult = { ok: true } | { ok: false; reasons: string[] };
@@ -30,7 +31,11 @@ export function numbersIn(text: string): string[] {
 }
 
 const COMMIT =
-  /\b(confirmed|booked|approved|pre-?approved|notified|reserved|on hold|guaranteed|locked in|sold to you)\b/i;
+  /\b(confirmed|booked|approved|pre-?approved|notified|reserved|on hold|guaranteed|locked in|sold to you|confirmad[oa]s?|reservad[oa]s?|(?:pre)?aprobad[oa]s?|agendad[oa]s?|notificad[oa]s?|garantizad[oa]s?)\b/i;
+
+/** Words that stand in for a count ("several", "varios") when the number itself was dropped. */
+const VAGUE_COUNT =
+  /\b(several|a few|some|many|plenty|a number of|a couple|multiple|numerous|varios|varias|algunos|algunas|muchos|muchas|unos cuantos|unas cuantas|un par)\b/gi;
 
 export type FinanceApprovalFlag =
   | 'approval_claim'
@@ -138,6 +143,18 @@ export function validateComposedReply(params: {
   const unsupported = numbersIn(r).filter((n) => !allowed.has(n));
   if (unsupported.length)
     reasons.push(`unsupported_numbers:${[...new Set(unsupported)].join(',')}`);
+
+  // "I found 5 Gladiators" must not come back as "several": a vague quantity word the draft
+  // did not use, together with a draft number that is gone, is a dropped count.
+  const vague = (r.match(VAGUE_COUNT) ?? []).filter(
+    (w) => !new RegExp(`\\b${w}\\b`, 'i').test(d),
+  );
+  if (vague.length) {
+    const kept = new Set(numbersIn(r));
+    const dropped = numbersIn(d).filter((n) => !kept.has(n));
+    if (dropped.length)
+      reasons.push(`dropped_count:${[...new Set(dropped)].join(',')}`);
+  }
 
   const commit = COMMIT.exec(r);
   if (commit && !new RegExp(`\\b${commit[1]}\\b`, 'i').test(d))

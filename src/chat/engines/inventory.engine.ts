@@ -322,6 +322,31 @@ export class InventoryEngine {
     });
   }
 
+  /**
+   * New / used split of the customer-visible matches, ignoring any condition filter in `c`:
+   * "2 new" alone hid three used units of the same model. Certified counts as used, the way
+   * the search treats it; rows with no usable condition are reported as `other`.
+   */
+  async conditionCounts(
+    c: InventoryCriteria,
+  ): Promise<{ new: number; used: number; other: number } | null> {
+    if (c.features?.length) return null;
+    const rows = await this.prisma.vehicle.groupBy({
+      by: ['condition'],
+      where: { AND: this.customerSearchWhere({ ...c, condition: undefined }) },
+      _count: { _all: true },
+    });
+    const out = { new: 0, used: 0, other: 0 };
+    for (const r of rows) {
+      const k = (r.condition ?? '').trim().toLowerCase();
+      const n = r._count._all;
+      if (k === 'new') out.new += n;
+      else if (k === 'used' || k === 'certified') out.used += n;
+      else out.other += n;
+    }
+    return out;
+  }
+
   async searchVehicles(c: InventoryCriteria) {
     const AND = this.customerSearchWhere(c);
     const orderBy: Prisma.VehicleOrderByWithRelationInput[] =

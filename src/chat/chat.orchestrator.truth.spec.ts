@@ -42,13 +42,14 @@ function loose<T extends object>(over: Record<string, unknown> = {}): T {
 }
 
 function harness(vehicle: InventoryVehicle | null, lang: 'en' | 'es') {
-  const inventory = loose({
+  const inventory = loose<Record<string, jest.Mock>>({
     getVehicleByVin: jest.fn(async () => vehicle),
     getVehicleByStock: jest.fn(async () => vehicle),
     getVehiclesByVin: jest.fn(async () => (vehicle ? [vehicle] : [])),
     alternatives: jest.fn(async () => []),
     searchVehicles: jest.fn(async () => []),
     countVehicles: jest.fn(async () => 0),
+    conditionCounts: jest.fn(async () => null),
   });
   const capabilities = loose({
     check: jest.fn(async () => ({ allowed: true })),
@@ -90,7 +91,7 @@ function harness(vehicle: InventoryVehicle | null, lang: 'en' | 'es') {
     u: {
       intents: [],
       primary: 'UNKNOWN',
-      entities: { vin: VIN },
+      entities: { vin: VIN } as Record<string, unknown>,
       sentiment: 'neutral',
       isQuestion: false,
     },
@@ -100,6 +101,7 @@ function harness(vehicle: InventoryVehicle | null, lang: 'en' | 'es') {
     questions: [] as Array<{ key: string; text: string }>,
     cards: [],
     vehicles: undefined as InventoryVehicle[] | undefined,
+    inventoryCounts: undefined as unknown,
     evidence: [],
     sources: new Set<string>(),
     facts: [] as string[],
@@ -244,3 +246,156 @@ describe.each(['en', 'es'] as const)(
     });
   },
 );
+
+const unit = (i: number, condition: string): InventoryVehicle => ({
+  vin: `1C6JJTBG0RL${String(100000 + i)}`,
+  year: 2026,
+  make: 'Jeep',
+  model: 'Gladiator',
+  condition,
+  status: 'PENDING_RECONCILIATION',
+  source: 'vauto_sftp:store-a',
+  freshnessState: 'FRESH',
+  lastSeenAt: '2026-12-09T15:30:00.000Z',
+});
+
+describe.each(['en', 'es'] as const)('inventory counts (%s)', (lang) => {
+  const saved = { ...process.env };
+  beforeEach(() => {
+    process.env.AMQUR_VAUTO_PUBLISH_LISTED = 'true';
+    process.env.AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES = '1500';
+    delete process.env.AMQUR_VAUTO_PUBLISH_AVAILABILITY;
+  });
+  afterEach(() => {
+    process.env = { ...saved };
+  });
+
+  type Tool = { run: (i: Record<string, unknown>) => Promise<string> };
+  const search = async (
+    h: ReturnType<typeof harness>,
+    input: Record<string, unknown>,
+  ) => {
+    const tool = (await h.orch.inventorySearchTool(h.t)) as Tool;
+    return JSON.parse(await tool.run(input)) as Record<string, unknown>;
+  };
+  const gladiators = (h: ReturnType<typeof harness>) => {
+    h.inventory.searchVehicles.mockResolvedValue([
+      unit(1, 'new'),
+      unit(2, 'new'),
+    ]);
+    h.inventory.conditionCounts.mockResolvedValue({
+      new: 2,
+      used: 3,
+      other: 0,
+    });
+  };
+
+  it('search_inventory: a condition filter the customer did not ask for is reported with the other units, and not remembered', async () => {
+    const h = harness(listed, lang);
+    gladiators(h);
+    const out = await search(h, { model: 'Gladiator', condition: 'new' });
+    expect(out.totalMatches).toBe(2);
+    expect(out.countsByCondition).toEqual({ new: 2, used: 0 });
+    expect(out.otherConditionCount).toBe(3);
+    expect(h.st.criteria.model).toBe('Gladiator');
+    expect(h.st.criteria.condition).toBeUndefined();
+    expect(h.t.inventoryCounts).toEqual([
+      { label: 'Gladiator', total: 5, counts: { new: 2, used: 3, other: 0 } },
+    ]);
+  });
+
+  it('search_inventory: a condition the customer stated is kept, and stays sticky', async () => {
+    const h = harness(listed, lang);
+    gladiators(h);
+    h.t.u.entities = { vehicle: { model: 'Gladiator', condition: 'new' } };
+    await search(h, { model: 'Gladiator', condition: 'new' });
+    expect(h.st.criteria.condition).toBe('new');
+    expect(h.t.inventoryCounts).toEqual([
+      { label: 'Gladiator', total: 2, counts: { new: 2, used: 0, other: 0 } },
+    ]);
+    // Next turn: nothing restated, the model repeats the filter — the preference holds.
+    h.t.u.entities = {};
+    await search(h, { model: 'Gladiator', condition: 'new' });
+    expect(h.st.criteria.condition).toBe('new');
+  });
+
+  it('search_inventory: no condition filter returns the split; zero matches record nothing', async () => {
+    const h = harness(listed, lang);
+    gladiators(h);
+    h.inventory.searchVehicles.mockResolvedValue([
+      unit(1, 'new'),
+      unit(2, 'new'),
+      unit(3, 'used'),
+      unit(4, 'used'),
+      unit(5, 'certified'),
+    ]);
+    const out = await search(h, { model: 'Gladiator' });
+    expect(out.totalMatches).toBe(5);
+    expect(out.countsByCondition).toEqual({ new: 2, used: 3 });
+    expect(out.otherConditionCount).toBeUndefined();
+
+    const none = harness(listed, lang);
+    none.inventory.searchVehicles.mockResolvedValue([]);
+    await search(none, { model: 'Gladiator' });
+    expect(none.t.inventoryCounts ?? []).toEqual([]);
+  });
+
+  it('conversation lane: the true counts are appended when the reply leaves them out, once', async () => {
+    const h = harness(listed, lang);
+    h.t.inventoryCounts = [
+      { label: 'Gladiator', total: 5, counts: { new: 2, used: 3, other: 0 } },
+    ];
+    const vague =
+      lang === 'es'
+        ? 'Hay varios Gladiator en el inventario actual.'
+        : 'We have 2 new Gladiators listed in our current inventory.';
+    const res = (await h.orch.finishConversation(
+      h.t,
+      vague,
+      'test-model',
+      Date.now(),
+    )) as { reply: string };
+    expect(res.reply).toBe(
+      `${vague}\n\n${
+        lang === 'es'
+          ? 'En el inventario actual: 5 Gladiator — 2 nuevos, 3 usados.'
+          : 'Listed now: 5 Gladiator — 2 new, 3 used.'
+      }`,
+    );
+    const exact =
+      lang === 'es'
+        ? 'Hay 5 Gladiator en el inventario actual: 2 nuevos y 3 usados.'
+        : 'There are 5 Gladiators listed: 2 new and 3 used.';
+    const same = (await h.orch.finishConversation(
+      h.t,
+      exact,
+      'test-model',
+      Date.now(),
+    )) as { reply: string };
+    expect(same.reply).toBe(exact);
+  });
+
+  it('tool lane: the search sentence gives the true total and names the model', async () => {
+    const h = harness(listed, lang);
+    const many = Array.from({ length: 24 }, (_, i) => ({
+      ...unit(i, 'new'),
+      model: 'Wrangler',
+    }));
+    h.inventory.searchVehicles.mockResolvedValue(many);
+    h.inventory.countVehicles.mockResolvedValue(28);
+    h.inventory.conditionCounts.mockResolvedValue({
+      new: 20,
+      used: 8,
+      other: 0,
+    });
+    h.t.u.entities = { vehicle: { model: 'Wrangler' } };
+    await h.orch.handleSearch(h.t);
+    expect(h.t.vehicles).toHaveLength(6);
+    const text = h.said();
+    expect(text).toMatch(/\b28 Wranglers?\b/);
+    expect(text).toMatch(
+      lang === 'es' ? /20 nuevos, 8 usados/ : /20 new, 8 used/,
+    );
+    expect(text).not.toMatch(/\b6 (?:opciones|Wranglers)\b/);
+  });
+});

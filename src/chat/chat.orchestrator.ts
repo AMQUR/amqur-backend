@@ -45,6 +45,11 @@ import {
 import { EscalationsService } from '../escalations/escalations.service';
 import { handoffReceiver } from '../escalations/handoff-receiver';
 import {
+  conditionSplit,
+  withInventoryCounts,
+  type InventoryCountSummary,
+} from './dialogue/inventory-count-line';
+import {
   isCustomerSellable,
   isListedUnit,
   listedLine,
@@ -488,6 +493,8 @@ type Turn = {
   lockReply?: boolean;
   /** A simulated (demo) vehicle was read this turn: the reply must be labeled as demo. */
   simulatedThisTurn?: boolean;
+  /** True counts of this turn's conversation-lane inventory searches (for the count line). */
+  inventoryCounts?: InventoryCountSummary[];
   quickReplies: string[];
   /** Social opener for this turn ("Hi there!") — replaces the generic acknowledgement. */
   socialPrefix?: string;
@@ -1836,6 +1843,61 @@ export class ChatOrchestrator {
                   : {}),
               })) ?? null)
             : found.length;
+        // New / used split of everything that matches, whatever condition filter was passed:
+        // "2 new" alone must not hide used units of the same model.
+        const split =
+          found.length && totalMatches !== null
+            ? await this.inventory
+                .conditionCounts({
+                  tenantId: t.tenantId,
+                  locationId: t.locationId,
+                  ...criteria,
+                  ...(priceUnpublished
+                    ? { maxPrice: undefined, sortBy: undefined }
+                    : {}),
+                })
+                .catch(() => null)
+            : null;
+        const allMatches = split ? split.new + split.used + split.other : null;
+        const otherConditionCount =
+          criteria.condition && allMatches !== null && totalMatches !== null
+            ? Math.max(0, allMatches - totalMatches)
+            : undefined;
+        // A condition filter counts as the customer's only when they said it this turn, or
+        // it repeats the preference already on file; otherwise it is the model's own guess.
+        const stated = t.u.entities.vehicle?.condition;
+        const keptCondition =
+          stated ??
+          (criteria.condition && criteria.condition === t.st.criteria.condition
+            ? criteria.condition
+            : undefined);
+        if (totalMatches) {
+          const label =
+            [
+              criteria.color,
+              criteria.model ?? criteria.make,
+              criteria.model || criteria.make ? undefined : criteria.bodyType,
+            ]
+              .filter(Boolean)
+              .join(' ') || null;
+          const filtered = !!criteria.condition && !!keptCondition;
+          const summary: InventoryCountSummary =
+            split && !filtered
+              ? { label, total: allMatches ?? totalMatches, counts: split }
+              : {
+                  label,
+                  total: totalMatches,
+                  counts: split
+                    ? criteria.condition === 'new'
+                      ? { new: totalMatches, used: 0, other: 0 }
+                      : { new: 0, used: totalMatches, other: 0 }
+                    : null,
+                };
+          t.inventoryCounts = [
+            ...(t.inventoryCounts ?? []).filter((x) => x.label !== label),
+            summary,
+          ];
+        }
         const shown = found.slice(0, 6);
         // What the customer is shopping for now — the tool lane reads this on later turns.
         t.st.department = 'sales';
@@ -1845,7 +1907,7 @@ export class ChatOrchestrator {
           ...(criteria.bodyType ? { bodyType: criteria.bodyType } : {}),
           ...(criteria.color ? { color: criteria.color } : {}),
           ...(criteria.maxPrice ? { maxPrice: criteria.maxPrice } : {}),
-          ...(criteria.condition ? { condition: criteria.condition } : {}),
+          ...(keptCondition ? { condition: keptCondition } : {}),
         } as typeof t.st.criteria;
         if (found.some((v) => v.simulated)) t.simulatedThisTurn = true;
         if (shown.length) {
@@ -1868,6 +1930,26 @@ export class ChatOrchestrator {
             ? {
                 priceFilter:
                   'NOT APPLIED: these listed units have no published price, so none can be confirmed under the budget or sorted by price. Say so plainly; the store gives the price.',
+              }
+            : {}),
+          ...(split
+            ? {
+                countsByCondition: criteria.condition
+                  ? criteria.condition === 'new'
+                    ? { new: totalMatches ?? 0, used: 0 }
+                    : { new: 0, used: totalMatches ?? 0 }
+                  : { new: split.new, used: split.used },
+              }
+            : {}),
+          ...(otherConditionCount !== undefined
+            ? {
+                otherConditionCount,
+                ...(otherConditionCount > 0
+                  ? {
+                      otherConditionNote:
+                        'More units of this model match in the other condition and were NOT returned. Give both numbers unless the customer asked for only new or only used.',
+                    }
+                  : {}),
               }
             : {}),
           cardsShownToCustomer: shown.length,
@@ -1943,6 +2025,12 @@ export class ChatOrchestrator {
       )
     )
       reply = `${reply}\n\n${tr(t.lang, '(Simulated demo inventory, not live stock.)', '(Inventario simulado de demostración, no existencias reales.)')}`;
+    // The true search counts, when the model left them out ("several", or only the new ones).
+    reply = withInventoryCounts(
+      reply,
+      t.lang === 'es' ? 'es' : 'en',
+      t.inventoryCounts ?? [],
+    );
     // Same rule as the tool lane: listed units are never called in stock or available.
     reply = this.applyListedWording(t, reply);
     st.turnCount += 1;
@@ -3630,6 +3718,8 @@ export class ChatOrchestrator {
       locationId: t.locationId,
       ...c,
     });
+    // Kept to tell whether the list below is still this exact search (its total is countable).
+    const exactMatches = vehicles;
     let relaxedNote: string | null = null;
     if (vehicles.length === 0) {
       // Loosen ONE constraint for alternatives; never silently rewrite the saved criteria.
@@ -3862,6 +3952,44 @@ export class ChatOrchestrator {
             ),
           );
       }
+      // The cards show at most six and a search returns at most 24: say the true total and,
+      // when nothing narrowed it to new or used, how it splits.
+      const exact = vehicles === exactMatches;
+      const total =
+        exact && vehicles.length >= 24
+          ? ((await this.inventory.countVehicles({
+              tenantId: t.tenantId,
+              locationId: t.locationId,
+              ...c,
+            })) ?? vehicles.length)
+          : vehicles.length;
+      const split =
+        exact && !c.condition
+          ? await this.inventory
+              .conditionCounts({
+                tenantId: t.tenantId,
+                locationId: t.locationId,
+                ...c,
+              })
+              .catch(() => null)
+          : null;
+      const lang = t.lang === 'es' ? 'es' : 'en';
+      const splitNote =
+        split &&
+        split.new + split.used + split.other === total &&
+        [split.new, split.used, split.other].filter(Boolean).length > 1
+          ? ` — ${conditionSplit(lang, split)}`
+          : '';
+      const more =
+        total > shown.length
+          ? tr(
+              t.lang,
+              `${splitNote ? ';' : ' —'} here are ${shown.length} of them`,
+              `${splitNote ? ';' : ' —'} aquí van ${shown.length}`,
+            )
+          : '';
+      const esWhat =
+        c.model || c.make || c.color ? esColorLabel(what) : 'opciones';
       // "In stock" is only said about vehicles that are; in-transit units are named as such.
       const transit = shown.filter((x) => x.status === 'IN_TRANSIT').length;
       if (shown.length === 1 && transit === 1) {
@@ -3901,12 +4029,16 @@ export class ChatOrchestrator {
                 t,
                 t.lang === 'es'
                   ? [
-                      `Encontré ${shown.length} opciones${under}. Dígame cuál le llama la atención.`,
+                      `Encontré ${total} ${esWhat}${under}${splitNote}${more}. Dígame cuál le llama la atención.`,
                     ]
-                  : [
-                      `I found ${shown.length} ${plural}${under} worth a look. Tell me which one catches your eye.`,
-                      `Here are ${shown.length} ${plural}${under} in stock right now — take a look.`,
-                    ],
+                  : more || splitNote
+                    ? [
+                        `I found ${total} ${plural}${under}${splitNote}${more}. Tell me which one catches your eye.`,
+                      ]
+                    : [
+                        `I found ${total} ${plural}${under} worth a look. Tell me which one catches your eye.`,
+                        `Here are ${total} ${plural}${under} in stock right now — take a look.`,
+                      ],
                 'foundN',
               ),
         );
