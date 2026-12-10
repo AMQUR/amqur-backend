@@ -59,6 +59,7 @@ import { AppraisalService } from '../trade/appraisal.service';
 import { IsNumber, Max, Min } from 'class-validator';
 import type { CreditLinkType } from '../finance/credit-destination';
 import { UploadsService } from '../uploads/uploads.service';
+import { SystemStatusService } from './system-status.service';
 
 class TextDto {
   @IsString() @MinLength(1) @MaxLength(4000) text!: string;
@@ -230,6 +231,7 @@ export class OperationsController {
     private readonly partsInquiries: PartsInquiryService,
     private readonly appointments: AppointmentService,
     private readonly turnLock: TurnLockService,
+    private readonly systemStatusService: SystemStatusService,
   ) {}
 
   // ── trade-in appraisal workflow (staff records; managers issue offers)
@@ -607,6 +609,26 @@ export class OperationsController {
   @Get('inventory/health')
   inventoryHealth(@CurrentUser() u: AuthUser, @Query('locationId') l?: string) {
     return this.ops.inventoryHealth(this.scope(u, undefined, l));
+  }
+
+  /**
+   * Platform health for managers: release, readiness, worker liveness, feeds, lead delivery,
+   * unnotified handoffs, dead letters and the watchdog's current conditions. Tenant staff see
+   * their own tenant (and rooftop when bound); a platform admin sees every tenant unless
+   * ?tenantId= narrows it. Counts, ids and ages only.
+   */
+  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
+  @Get('system-status')
+  systemStatus(
+    @CurrentUser() u: AuthUser,
+    @Query('tenantId') t?: string,
+    @Query('locationId') l?: string,
+  ) {
+    assertStaffRole(u);
+    return this.systemStatusService.status({
+      tenantId: u.role === 'SUPER_ADMIN' && !t ? null : resolveTenantId(u, t),
+      locationId: resolveLocationScope(u, l),
+    });
   }
 
   @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
