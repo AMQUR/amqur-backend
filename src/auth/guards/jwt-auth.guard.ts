@@ -11,6 +11,28 @@ import { ConfigService } from '@nestjs/config';
 import { Reflector } from '@nestjs/core';
 import { IS_PUBLIC_KEY } from '../../common/decorators/public.decorator';
 
+/**
+ * The only handlers a password-only session of an MFA-required role may reach: enrolment and
+ * sign-out on AuthController.
+ */
+const MFA_ENROLMENT_HANDLERS: ReadonlySet<string> = new Set([
+  'setupMfa',
+  'confirmMfa',
+  'logout',
+  'logoutAll',
+]);
+
+function isMfaEnrolmentHandler(
+  controller: { name?: string } | undefined,
+  handler: { name?: string } | undefined,
+): boolean {
+  return (
+    controller?.name === 'AuthController' &&
+    !!handler?.name &&
+    MFA_ENROLMENT_HANDLERS.has(handler.name)
+  );
+}
+
 @Injectable()
 export class JwtAuthGuard implements CanActivate {
   constructor(
@@ -91,8 +113,9 @@ export class JwtAuthGuard implements CanActivate {
       mfaRequiredRoles().includes(user.role ?? '') &&
       !(user.amr ?? []).includes('otp')
     ) {
-      const url: string = request.originalUrl ?? request.url ?? '';
-      if (!/\/auth\/(mfa\/(setup|confirm)|logout(-all)?)\b/.test(url)) {
+      // Decided from the handler Nest matched, never from the URL text: the query string is
+      // caller-controlled and Express matches paths loosely, so a string test can be dodged.
+      if (!isMfaEnrolmentHandler(controller, handler)) {
         throw new ForbiddenException('mfa_enrollment_required');
       }
     }
