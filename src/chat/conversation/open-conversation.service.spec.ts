@@ -1,5 +1,6 @@
 import {
   OpenConversationService,
+  PAYMENT_DISCLOSURE,
   storeContactsFrom,
 } from './open-conversation.service';
 import type { LlmGenerateParams } from '../../ai/llm.provider';
@@ -192,6 +193,144 @@ describe('OpenConversationService', () => {
     expect(calls[1].messages.at(-1)?.content).toContain('system_check');
   });
 
+  it('rejects a payment or rate figure nobody supplied; accepts loan_payment results (EN/ES)', async () => {
+    for (const [lang, ask, invented, grounded] of [
+      [
+        'en',
+        'What would it cost me per month?',
+        'You would be around $499/mo at 3.9% APR.',
+        'On $30,000 at 6.9% APR for 60 months, the payment is about $593 a month.',
+      ],
+      [
+        'es',
+        '¿Cuánto pagaría al mes?',
+        'Serían unos $499 al mes con 3.9% de interés.',
+        'Con $30,000 al 6.9% de interés a 60 meses, el pago sería de unos $593 al mes.',
+      ],
+    ] as const) {
+      // Invented twice: the repair fails too, so the tool lane answers instead.
+      const bad = make({ replies: [{ text: invented }, { text: invented }] });
+      const res = await bad.svc.answer({
+        ...base,
+        lang,
+        transcript: [{ role: 'USER', content: ask }],
+      });
+      expect(res).toEqual({ ok: false, reason: 'guard_rejected' });
+      expect(bad.calls[1].messages.at(-1)?.content).toContain(
+        'neither the customer nor a tool gave',
+      );
+
+      // The model chose the inputs itself: running the tool does not launder them.
+      const laundered = make({ replies: [] });
+      const viaTool = async (p: LlmGenerateParams) => {
+        laundered.calls.push(p);
+        await p.localTools
+          ?.find((x) => x.name === 'loan_payment')
+          ?.run({ price: 24000, annualRatePercent: 3.9, termMonths: 60 });
+        return {
+          ok: true as const,
+          attempts: 1,
+          result: {
+            text:
+              lang === 'es'
+                ? 'Con $24,000 al 3.9% de interés a 60 meses, serían unos $441 al mes.'
+                : 'On $24,000 at 3.9% APR for 60 months, that is about $441 a month.',
+            provider: 'anthropic',
+            model: 'm',
+            latencyMs: 1,
+            toolsUsed: ['loan_payment'],
+          },
+        };
+      };
+      laundered.router.route.mockImplementation(viaTool as never);
+      expect(
+        await laundered.svc.answer({
+          ...base,
+          lang,
+          transcript: [
+            // An earlier assistant row is not the customer's number either.
+            { role: 'USER', content: ask },
+            { role: 'ASSISTANT', content: 'Maybe $24,000 at 3.9%?' },
+            { role: 'USER', content: ask },
+          ],
+        }),
+      ).toEqual({ ok: false, reason: 'guard_rejected' });
+
+      // Nor does the calculator: constants and functions can mint any number.
+      const minted = make({ replies: [] });
+      minted.router.route.mockImplementation((async (p: LlmGenerateParams) => {
+        minted.calls.push(p);
+        await p.localTools
+          ?.find((x) => x.name === 'calculate')
+          ?.run({ expression: 'round(pi * 158.84, 0)' });
+        await p.localTools
+          ?.find((x) => x.name === 'calculate')
+          ?.run({
+            expression:
+              '100 * 12 / 12 * 12 - 100 * 12 / 12 * 12 / 12 * 12 + 100 + 100 + 100 + 100 + 100 - 1',
+          });
+        return {
+          ok: true as const,
+          attempts: 1,
+          result: {
+            text:
+              lang === 'es'
+                ? 'Serían unos $499 al mes.'
+                : 'That would be about $499 a month.',
+            provider: 'anthropic',
+            model: 'm',
+            latencyMs: 1,
+            toolsUsed: ['calculate'],
+          },
+        };
+      }) as never);
+      expect(
+        await minted.svc.answer({
+          ...base,
+          lang,
+          transcript: [{ role: 'USER', content: ask }],
+        }),
+      ).toEqual({ ok: false, reason: 'guard_rejected' });
+
+      // The model ran loan_payment on the customer's numbers: its result is a source.
+      const good = make({
+        replies: [{ text: grounded, toolsUsed: ['loan_payment'] }],
+      });
+      good.router.route.mockImplementationOnce(async (p: LlmGenerateParams) => {
+        good.calls.push(p);
+        await p.localTools
+          ?.find((x) => x.name === 'loan_payment')
+          ?.run({
+            price: 30000,
+            annualRatePercent: 6.9,
+            termMonths: 60,
+            downPayment: 0,
+          });
+        return {
+          ok: true,
+          attempts: 1,
+          result: {
+            text: grounded,
+            provider: 'anthropic',
+            model: 'm',
+            latencyMs: 1,
+            toolsUsed: ['loan_payment'],
+          },
+        };
+      });
+      const ok = await good.svc.answer({
+        ...base,
+        lang,
+        transcript: [
+          { role: 'USER', content: 'price 30k at 6.9% for 60 months' },
+        ],
+      });
+      expect(ok).toMatchObject({ ok: true, repaired: false });
+      expect(ok.ok && ok.text.startsWith(grounded)).toBe(true);
+      expect(ok.ok && ok.text.endsWith(PAYMENT_DISCLOSURE[lang])).toBe(true);
+    }
+  });
+
   it('never streams a sentence that fails the guard, and retracts what was shown', async () => {
     const { svc, router } = make({});
     router.route.mockImplementationOnce((async (p: LlmGenerateParams) => {
@@ -287,6 +426,35 @@ describe('OpenConversationService', () => {
         transcript: [{ role: 'USER', content: 'x' }],
       }),
     ).toEqual({ ok: false, reason: 'provider_error' });
+  });
+
+  it('makes at most two attempts, inside one 60-second budget', async () => {
+    const { svc, calls, router } = make({ replies: [null, null, null, null] });
+    expect(
+      await svc.answer({
+        ...base,
+        transcript: [{ role: 'USER', content: 'x' }],
+      }),
+    ).toEqual({ ok: false, reason: 'provider_error' });
+    expect(router.route).toHaveBeenCalledTimes(2);
+    for (const c of calls) expect(c.timeoutMs).toBeLessThanOrEqual(60_000);
+    expect(calls[1].timeoutMs).toBeLessThan(calls[0].timeoutMs ?? 0);
+  });
+
+  it('does not retry a reply that was cut off at the token limit', async () => {
+    const { svc, router } = make({ replies: [] });
+    router.route.mockImplementation(async () => ({
+      ok: false,
+      reason: 'truncated',
+      attempts: 1,
+    }));
+    expect(
+      await svc.answer({
+        ...base,
+        transcript: [{ role: 'USER', content: 'x' }],
+      }),
+    ).toEqual({ ok: false, reason: 'truncated' });
+    expect(router.route).toHaveBeenCalledTimes(1);
   });
 
   it('buildMessages keeps the newest turns, starts on a user turn and redacts card numbers', () => {

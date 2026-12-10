@@ -279,6 +279,77 @@ describe('LlmRouterService', () => {
     expect(res.find((x) => !x.ok)).toMatchObject({ reason: 'rate_limited' });
   });
 
+  it('caps concurrent provider calls at 16 when no limit is configured', async () => {
+    const a = withUsage('anthropic', 1, 1, 50);
+    const off = provider('openai', async () => ({ text: 'x' }), false);
+    const r = new LlmRouterService(
+      a as never,
+      off as never,
+      metrics as never,
+      memCache() as never,
+      cfgWith({}) as never,
+    );
+    expect((await r.status()).maxConcurrency).toBe(16);
+    const res = await Promise.all(Array.from({ length: 18 }, () => call(r)));
+    expect(res.filter((x) => x.ok)).toHaveLength(16);
+    expect(res.filter((x) => !x.ok)).toEqual([
+      { ok: false, reason: 'rate_limited', attempts: 0 },
+      { ok: false, reason: 'rate_limited', attempts: 0 },
+    ]);
+  });
+
+  it.each(['max_tokens', 'length'])(
+    'treats a reply cut off at the token limit (%s) as a failed attempt, and still meters it',
+    async (stopReason) => {
+      const cut = {
+        providerId: 'anthropic',
+        isAvailable: () => true,
+        generate: jest.fn(async () => ({
+          text: 'The payment would be about',
+          provider: 'anthropic',
+          model: 'm',
+          latencyMs: 1,
+          inputTokens: 700,
+          outputTokens: 300,
+          stopReason,
+        })),
+      };
+      const o = provider('openai', async () => ({
+        text: 'A complete answer.',
+      }));
+      const cache = memCache();
+      const r = new LlmRouterService(
+        cut as never,
+        o as never,
+        metrics as never,
+        cache as never,
+        cfgWith({ LLM_PRIMARY_PROVIDER: 'anthropic' }) as never,
+      );
+      const res = await call(r);
+      expect(res).toMatchObject({ ok: true, attempts: 2 });
+      expect(res.ok && res.result.text).toBe('A complete answer.');
+      expect((await r.status()).tokensUsedToday).toBe(1000);
+
+      // With nothing to fall back to, the truncated text is not returned as an answer.
+      const off = provider('openai', async () => ({ text: 'x' }), false);
+      const alone = new LlmRouterService(
+        cut as never,
+        off as never,
+        metrics as never,
+        memCache() as never,
+        cfgWith({}) as never,
+      );
+      expect(await call(alone)).toEqual({
+        ok: false,
+        reason: 'truncated',
+        attempts: 1,
+      });
+      // A cut-off reply is not a provider outage: the circuit stays closed.
+      for (let i = 0; i < 6; i += 1) await call(alone);
+      expect(cut.generate.mock.calls.length).toBeGreaterThanOrEqual(8);
+    },
+  );
+
   it('meters cost only from owner-configured prices, in micro-USD', async () => {
     const off = provider('openai', async () => ({ text: 'x' }), false);
     const r = new LlmRouterService(

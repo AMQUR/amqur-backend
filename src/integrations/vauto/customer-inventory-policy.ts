@@ -79,18 +79,92 @@ export function customerInventoryFreshness(
   };
 }
 
+/** What the sellable check reads off a vehicle card. */
+type SellableFields = {
+  status?: string | null;
+  source?: string | null;
+  freshnessState?: string | null;
+};
+
+/**
+ * A fresh vAuto unit shown under listed mode: in the store's current export, with no
+ * availability field from the vendor. Customer reads already filter by export age
+ * (customerInventoryFreshness); the card's own freshness state is checked again here so a
+ * stale card held in memory is never treated as listed.
+ */
+export function isListedUnit(v: SellableFields): boolean {
+  return (
+    vautoListedMode() &&
+    v.status === 'PENDING_RECONCILIATION' &&
+    typeof v.source === 'string' &&
+    v.source.startsWith(VAUTO_SFTP_SOURCE) &&
+    v.freshnessState === 'FRESH'
+  );
+}
+
+/**
+ * The one answer to "may the assistant keep working with this vehicle?" (select it, request a
+ * test drive, start a purchase request). AVAILABLE and IN_TRANSIT as before, plus listed units.
+ * It says nothing about wording: a listed unit is still never called available.
+ */
+export function isCustomerSellable(v: SellableFields): boolean {
+  return (
+    v.status === 'AVAILABLE' || v.status === 'IN_TRANSIT' || isListedUnit(v)
+  );
+}
+
+/** "Dec 9, 9:30 AM CST" in the store's timezone, or null when the timestamp is unusable. */
+function exportTime(
+  lang: 'en' | 'es',
+  asOf?: string | null,
+  timezone?: string | null,
+): string | null {
+  const at = asOf ? new Date(asOf) : null;
+  if (!at || Number.isNaN(at.getTime())) return null;
+  try {
+    return new Intl.DateTimeFormat(lang === 'es' ? 'es-US' : 'en-US', {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      timeZone: timezone || 'America/Chicago',
+      timeZoneName: 'short',
+    })
+      .format(at)
+      .replace(/[\u202f\u00a0]/g, ' ');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Owner-approved sentence for one listed unit: listed in <store>'s current inventory as of
+ * <export time>, confirm with the store. The answer to "is it still available?".
+ */
+export function listedLine(
+  lang: 'en' | 'es',
+  o: { store?: string | null; asOf?: string | null; timezone?: string | null },
+): string {
+  const when = exportTime(lang, o.asOf, o.timezone);
+  if (lang === 'es')
+    return `Aparece en el inventario actual de ${o.store || 'la agencia'} al ${when ?? 'último corte de inventario'} — confirme con la agencia.`;
+  return `It's listed in ${o.store ? `${o.store}'s` : "the store's"} current inventory as of ${when ?? 'the latest inventory export'} — please confirm with the store.`;
+}
+
 const LISTED_NOTE = {
   en: 'The store confirms availability.',
   es: 'La agencia confirma la disponibilidad.',
 } as const;
 
-/**
- * Rewrites availability words for listed units ("in stock" -> "listed in current inventory")
- * and adds one line saying the store confirms availability. Deterministic, so it also covers
- * the tool lane's fixed sentences.
- */
-export function listedWording(text: string, lang: 'en' | 'es'): string {
-  let out = text
+// "available" said of a person, a time slot or a feature of this chat is not a stock word.
+const AVAILABLE_EN =
+  /(?<!\b(?:I'm|I’m|I am|we're|we’re|we are|team is|advisors? (?:is|are)|someone is|staff (?:is|are)|times?|slots?|appointments?|(?:that|this) (?:isn't|isn’t|is not)) )\b(?:still |currently |now )?available(?: right now| now| today)?\b(?! (?:to (?:help|answer|chat|talk|assist)|here\b|times?\b|slots?\b|appointments?\b))/gi;
+const DISPONIBLE_ES =
+  /(?<!\b(?:estoy|estamos|horarios?|citas?|(?:eso|esto) no está) )\bdisponibles?\b(?! (?:para (?:ayudar|responder|atender)|aquí\b))/gi;
+
+/** Stock words -> listed wording; text without any comes back unchanged. */
+export function rewriteStockWords(text: string): string {
+  return text
     .replace(
       /\b(?:still |that are |I can verify |showing as |shows as )?in stock(?: right now| for that right now)?\b/gi,
       'listed in current inventory',
@@ -100,7 +174,26 @@ export function listedWording(text: string, lang: 'en' | 'es'): string {
       /\b(?:que )?puedo verificar en existencia\b/gi,
       'en el inventario actual',
     )
-    .replace(/\ben existencia\b/gi, 'en el inventario actual');
+    .replace(/\ben (?:existencia|stock)\b/gi, 'en el inventario actual')
+    .replace(
+      /\b(?:showing as |shows as )?available in (?=(?:the|our|its|their)\b)/gi,
+      'listed in ',
+    )
+    .replace(
+      /\bdisponibles? en el inventario actual\b/gi,
+      'en el inventario actual',
+    )
+    .replace(AVAILABLE_EN, 'listed in current inventory')
+    .replace(DISPONIBLE_ES, 'en el inventario actual');
+}
+
+/**
+ * Rewrites availability words for listed units ("in stock", "available", "disponible" ->
+ * "listed in current inventory") and adds one line saying the store confirms availability.
+ * Deterministic, so it also covers the tool lane's fixed sentences.
+ */
+export function listedWording(text: string, lang: 'en' | 'es'): string {
+  let out = rewriteStockWords(text);
   if (!out.includes(LISTED_NOTE[lang]))
     out = `${out.trimEnd()} ${LISTED_NOTE[lang]}`;
   return out;

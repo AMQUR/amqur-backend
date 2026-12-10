@@ -44,8 +44,18 @@ import {
 } from '../locations/store-hours.service';
 import { EscalationsService } from '../escalations/escalations.service';
 import { handoffReceiver } from '../escalations/handoff-receiver';
+import { leadHandoffLine } from './dialogue/lead-handoff-line';
 import {
+  conditionSplit,
+  withInventoryCounts,
+  type InventoryCountSummary,
+} from './dialogue/inventory-count-line';
+import {
+  isCustomerSellable,
+  isListedUnit,
+  listedLine,
   listedWording,
+  rewriteStockWords,
   vautoListingOnly,
 } from '../integrations/vauto/customer-inventory-policy';
 import { LeadsService } from '../leads/leads.service';
@@ -484,6 +494,8 @@ type Turn = {
   lockReply?: boolean;
   /** A simulated (demo) vehicle was read this turn: the reply must be labeled as demo. */
   simulatedThisTurn?: boolean;
+  /** True counts of this turn's conversation-lane inventory searches (for the count line). */
+  inventoryCounts?: InventoryCountSummary[];
   quickReplies: string[];
   /** Social opener for this turn ("Hi there!") — replaces the generic acknowledgement. */
   socialPrefix?: string;
@@ -1385,6 +1397,21 @@ export class ChatOrchestrator {
     return this.finishConversation(t, res.text, res.model, started);
   }
 
+  /**
+   * Listed units are never called in stock or available, whichever lane wrote the text. Cards
+   * carrying a listed unit always get the "store confirms availability" line; a follow-up
+   * about the selected listed vehicle (no cards) gets it only when a stock word was rewritten.
+   */
+  private applyListedWording(t: Turn, reply: string): string {
+    if (!vautoListingOnly()) return reply;
+    const lang = t.lang === 'es' ? 'es' : 'en';
+    if (t.vehicles?.some((v) => v.status === 'PENDING_RECONCILIATION'))
+      return listedWording(reply, lang);
+    if (t.st.selectedStatus !== 'PENDING_RECONCILIATION') return reply;
+    const out = rewriteStockWords(reply);
+    return out === reply ? reply : listedWording(out, lang);
+  }
+
   private readonly tenantSlugs = new Map<string, string | null>();
 
   /**
@@ -1817,6 +1844,61 @@ export class ChatOrchestrator {
                   : {}),
               })) ?? null)
             : found.length;
+        // New / used split of everything that matches, whatever condition filter was passed:
+        // "2 new" alone must not hide used units of the same model.
+        const split =
+          found.length && totalMatches !== null
+            ? await this.inventory
+                .conditionCounts({
+                  tenantId: t.tenantId,
+                  locationId: t.locationId,
+                  ...criteria,
+                  ...(priceUnpublished
+                    ? { maxPrice: undefined, sortBy: undefined }
+                    : {}),
+                })
+                .catch(() => null)
+            : null;
+        const allMatches = split ? split.new + split.used + split.other : null;
+        const otherConditionCount =
+          criteria.condition && allMatches !== null && totalMatches !== null
+            ? Math.max(0, allMatches - totalMatches)
+            : undefined;
+        // A condition filter counts as the customer's only when they said it this turn, or
+        // it repeats the preference already on file; otherwise it is the model's own guess.
+        const stated = t.u.entities.vehicle?.condition;
+        const keptCondition =
+          stated ??
+          (criteria.condition && criteria.condition === t.st.criteria.condition
+            ? criteria.condition
+            : undefined);
+        if (totalMatches) {
+          const label =
+            [
+              criteria.color,
+              criteria.model ?? criteria.make,
+              criteria.model || criteria.make ? undefined : criteria.bodyType,
+            ]
+              .filter(Boolean)
+              .join(' ') || null;
+          const filtered = !!criteria.condition && !!keptCondition;
+          const summary: InventoryCountSummary =
+            split && !filtered
+              ? { label, total: allMatches ?? totalMatches, counts: split }
+              : {
+                  label,
+                  total: totalMatches,
+                  counts: split
+                    ? criteria.condition === 'new'
+                      ? { new: totalMatches, used: 0, other: 0 }
+                      : { new: 0, used: totalMatches, other: 0 }
+                    : null,
+                };
+          t.inventoryCounts = [
+            ...(t.inventoryCounts ?? []).filter((x) => x.label !== label),
+            summary,
+          ];
+        }
         const shown = found.slice(0, 6);
         // What the customer is shopping for now — the tool lane reads this on later turns.
         t.st.department = 'sales';
@@ -1826,7 +1908,7 @@ export class ChatOrchestrator {
           ...(criteria.bodyType ? { bodyType: criteria.bodyType } : {}),
           ...(criteria.color ? { color: criteria.color } : {}),
           ...(criteria.maxPrice ? { maxPrice: criteria.maxPrice } : {}),
-          ...(criteria.condition ? { condition: criteria.condition } : {}),
+          ...(keptCondition ? { condition: keptCondition } : {}),
         } as typeof t.st.criteria;
         if (found.some((v) => v.simulated)) t.simulatedThisTurn = true;
         if (shown.length) {
@@ -1849,6 +1931,26 @@ export class ChatOrchestrator {
             ? {
                 priceFilter:
                   'NOT APPLIED: these listed units have no published price, so none can be confirmed under the budget or sorted by price. Say so plainly; the store gives the price.',
+              }
+            : {}),
+          ...(split
+            ? {
+                countsByCondition: criteria.condition
+                  ? criteria.condition === 'new'
+                    ? { new: totalMatches ?? 0, used: 0 }
+                    : { new: 0, used: totalMatches ?? 0 }
+                  : { new: split.new, used: split.used },
+              }
+            : {}),
+          ...(otherConditionCount !== undefined
+            ? {
+                otherConditionCount,
+                ...(otherConditionCount > 0
+                  ? {
+                      otherConditionNote:
+                        'More units of this model match in the other condition and were NOT returned. Give both numbers unless the customer asked for only new or only used.',
+                    }
+                  : {}),
               }
             : {}),
           cardsShownToCustomer: shown.length,
@@ -1924,6 +2026,14 @@ export class ChatOrchestrator {
       )
     )
       reply = `${reply}\n\n${tr(t.lang, '(Simulated demo inventory, not live stock.)', '(Inventario simulado de demostración, no existencias reales.)')}`;
+    // The true search counts, when the model left them out ("several", or only the new ones).
+    reply = withInventoryCounts(
+      reply,
+      t.lang === 'es' ? 'es' : 'en',
+      t.inventoryCounts ?? [],
+    );
+    // Same rule as the tool lane: listed units are never called in stock or available.
+    reply = this.applyListedWording(t, reply);
     st.turnCount += 1;
     st.lastReplySig = signature(reply);
     st.fallbacks = 0;
@@ -3449,8 +3559,7 @@ export class ChatOrchestrator {
       t.s.externalKey,
     );
     await this.attachVehicleEvidence(t, [v]);
-    const sellable = v.status === 'AVAILABLE' || v.status === 'IN_TRANSIT';
-    if (!sellable) {
+    if (!isCustomerSellable(v)) {
       t.answers.push(
         tr(
           t.lang,
@@ -3527,9 +3636,29 @@ export class ChatOrchestrator {
           ),
         );
       }
-      const next = this.salesNextStep(t);
+      // A listed unit has no published price to estimate on: say what "listed" means and
+      // offer the visit instead of a payment estimate.
+      const unpriced = isListedUnit(v) && !v.price;
+      if (unpriced) t.answers.push(await this.listedNote(t, v));
+      const next = unpriced
+        ? tr(
+            t.lang,
+            'Would you like to request a time to see it?',
+            '¿Quiere pedir una hora para verlo?',
+          )
+        : this.salesNextStep(t);
       if (next) this.ask(t, 'none', next, 8);
     }
+  }
+
+  /** "It's listed in <store>'s current inventory as of <export time> — please confirm with the store." */
+  private async listedNote(t: Turn, v: InventoryVehicle): Promise<string> {
+    const store = await this.rooftop(t);
+    return listedLine(t.lang === 'es' ? 'es' : 'en', {
+      store: v.rooftopName || store.name,
+      asOf: v.lastSeenAt,
+      timezone: store.timezone,
+    });
   }
 
   private mergeCriteria(t: Turn) {
@@ -3590,6 +3719,8 @@ export class ChatOrchestrator {
       locationId: t.locationId,
       ...c,
     });
+    // Kept to tell whether the list below is still this exact search (its total is countable).
+    const exactMatches = vehicles;
     let relaxedNote: string | null = null;
     if (vehicles.length === 0) {
       // Loosen ONE constraint for alternatives; never silently rewrite the saved criteria.
@@ -3822,6 +3953,44 @@ export class ChatOrchestrator {
             ),
           );
       }
+      // The cards show at most six and a search returns at most 24: say the true total and,
+      // when nothing narrowed it to new or used, how it splits.
+      const exact = vehicles === exactMatches;
+      const total =
+        exact && vehicles.length >= 24
+          ? ((await this.inventory.countVehicles({
+              tenantId: t.tenantId,
+              locationId: t.locationId,
+              ...c,
+            })) ?? vehicles.length)
+          : vehicles.length;
+      const split =
+        exact && !c.condition
+          ? await this.inventory
+              .conditionCounts({
+                tenantId: t.tenantId,
+                locationId: t.locationId,
+                ...c,
+              })
+              .catch(() => null)
+          : null;
+      const lang = t.lang === 'es' ? 'es' : 'en';
+      const splitNote =
+        split &&
+        split.new + split.used + split.other === total &&
+        [split.new, split.used, split.other].filter(Boolean).length > 1
+          ? ` — ${conditionSplit(lang, split)}`
+          : '';
+      const more =
+        total > shown.length
+          ? tr(
+              t.lang,
+              `${splitNote ? ';' : ' —'} here are ${shown.length} of them`,
+              `${splitNote ? ';' : ' —'} aquí van ${shown.length}`,
+            )
+          : '';
+      const esWhat =
+        c.model || c.make || c.color ? esColorLabel(what) : 'opciones';
       // "In stock" is only said about vehicles that are; in-transit units are named as such.
       const transit = shown.filter((x) => x.status === 'IN_TRANSIT').length;
       if (shown.length === 1 && transit === 1) {
@@ -3861,12 +4030,16 @@ export class ChatOrchestrator {
                 t,
                 t.lang === 'es'
                   ? [
-                      `Encontré ${shown.length} opciones${under}. Dígame cuál le llama la atención.`,
+                      `Encontré ${total} ${esWhat}${under}${splitNote}${more}. Dígame cuál le llama la atención.`,
                     ]
-                  : [
-                      `I found ${shown.length} ${plural}${under} worth a look. Tell me which one catches your eye.`,
-                      `Here are ${shown.length} ${plural}${under} in stock right now — take a look.`,
-                    ],
+                  : more || splitNote
+                    ? [
+                        `I found ${total} ${plural}${under}${splitNote}${more}. Tell me which one catches your eye.`,
+                      ]
+                    : [
+                        `I found ${total} ${plural}${under} worth a look. Tell me which one catches your eye.`,
+                        `Here are ${total} ${plural}${under} in stock right now — take a look.`,
+                      ],
                 'foundN',
               ),
         );
@@ -4052,7 +4225,19 @@ export class ChatOrchestrator {
       );
       return;
     }
-    if (!v.price || !(v.status === 'AVAILABLE' || v.status === 'IN_TRANSIT')) {
+    if (!v.price && isListedUnit(v)) {
+      // Listed units carry no published price; the conversation lane can still run the
+      // arithmetic on numbers the customer brings.
+      t.answers.push(
+        tr(
+          t.lang,
+          `The store hasn’t published a price for the ${vehicleLabel(v)}, so I can’t estimate a payment on it. If you have a price, rate and term in mind, I can run those numbers.`,
+          `La agencia no ha publicado un precio para el ${vehicleLabel(v)}, así que no puedo estimar un pago. Si tiene un precio, tasa y plazo en mente, puedo calcular con esos números.`,
+        ),
+      );
+      return;
+    }
+    if (!v.price || !isCustomerSellable(v)) {
       t.answers.push(
         tr(
           t.lang,
@@ -4297,7 +4482,7 @@ export class ChatOrchestrator {
   /** Same assumptions across the vehicles being compared — consistent, deterministic. */
   private async handleMultiPayment(t: Turn, vins: string[]) {
     const vs = (await this.inventory.getVehiclesByVin(t.tenantId, vins)).filter(
-      (v) => v.price && (v.status === 'AVAILABLE' || v.status === 'IN_TRANSIT'),
+      (v) => v.price && isCustomerSellable(v),
     );
     if (!vs.length) return;
     t.toolCount += 1;
@@ -4674,7 +4859,7 @@ export class ChatOrchestrator {
       );
       return;
     }
-    if (!(v.status === 'AVAILABLE' || v.status === 'IN_TRANSIT')) {
+    if (!isCustomerSellable(v)) {
       t.answers.push(
         tr(
           t.lang,
@@ -5341,7 +5526,7 @@ export class ChatOrchestrator {
         st.selectedVin,
       );
       st.selectedStatus = v?.status ?? st.selectedStatus;
-      if (!v || (v.status !== 'AVAILABLE' && v.status !== 'IN_TRANSIT')) {
+      if (!v || !isCustomerSellable(v)) {
         t.answers.push(
           tr(
             t.lang,
@@ -5350,6 +5535,10 @@ export class ChatOrchestrator {
           ),
         );
         return;
+      }
+      if (isListedUnit(v) && !t.handled.has('LISTED_NOTE')) {
+        t.handled.add('LISTED_NOTE');
+        t.answers.push(await this.listedNote(t, v));
       }
       if (v.status === 'IN_TRANSIT') {
         if (!t.handled.has('IN_TRANSIT_NOTE')) {
@@ -5586,6 +5775,11 @@ export class ChatOrchestrator {
           st.selectedVin &&
           st.selectedStatus === 'IN_TRANSIT'
             ? `Vehicle ${st.selectedVin}${st.selectedStock ? ` (stock ${st.selectedStock})` : ''} is IN TRANSIT — confirm arrival before any test drive`
+            : null,
+          type !== 'SERVICE' &&
+          st.selectedVin &&
+          st.selectedStatus === 'PENDING_RECONCILIATION'
+            ? `Vehicle ${st.selectedVin}${st.selectedStock ? ` (stock ${st.selectedStock})` : ''} is LISTED in the inventory export, availability not confirmed — confirm it is on site before the visit`
             : null,
           t.u.entities.looseTime
             ? `Customer said "${t.u.entities.looseTime.replace('_', ' ')}" — confirm exact time`
@@ -6351,17 +6545,23 @@ export class ChatOrchestrator {
               `The ${lbl} isn’t on the lot yet — it’s marked in transit. I don’t have a verified arrival date, so I won’t guess one.`,
               `El ${lbl} aún no está en el lote — aparece en tránsito. No tengo una fecha de llegada verificada, así que no voy a adivinar.`,
             )
-          : v.status === 'AVAILABLE'
+          : isListedUnit(v)
             ? tr(
                 t.lang,
-                `It’s showing as in stock, but the listing doesn’t include the date it arrived, so I can’t say how long it’s been here — the sales team can tell you.`,
-                `Aparece en inventario, pero el anuncio no incluye la fecha en que llegó, así que no puedo decir cuánto tiempo lleva — el equipo de ventas se lo dice.`,
+                `It’s listed in the store’s current inventory, but the listing doesn’t include the date it arrived, so I can’t say how long it’s been here — the sales team can tell you.`,
+                `Aparece en el inventario actual de la agencia, pero el anuncio no incluye la fecha en que llegó, así que no puedo decir cuánto tiempo lleva — el equipo de ventas se lo dice.`,
               )
-            : tr(
-                t.lang,
-                `The ${lbl} isn’t showing as available right now.`,
-                `El ${lbl} no aparece disponible en este momento.`,
-              ),
+            : v.status === 'AVAILABLE'
+              ? tr(
+                  t.lang,
+                  `It’s showing as in stock, but the listing doesn’t include the date it arrived, so I can’t say how long it’s been here — the sales team can tell you.`,
+                  `Aparece en inventario, pero el anuncio no incluye la fecha en que llegó, así que no puedo decir cuánto tiempo lleva — el equipo de ventas se lo dice.`,
+                )
+              : tr(
+                  t.lang,
+                  `The ${lbl} isn’t showing as available right now.`,
+                  `El ${lbl} no aparece disponible en este momento.`,
+                ),
       );
       this.ask(
         t,
@@ -6438,23 +6638,25 @@ export class ChatOrchestrator {
       bits.push(tr(t.lang, `It's ${v.color}.`, `Es color ${v.color}.`));
     if (/engine|trim/.test(m) && (v.trim || v.engine))
       bits.push(`${v.trim ?? ''} ${v.engine ?? ''}`.trim() + '.');
-    if (/available|sold|still/.test(m)) {
+    if (/available|sold|still|disponible|vendid|sigue|todav[ií]a/.test(m)) {
       const ev = t.evidence.find(
         (e) =>
           e.field === 'inventory_availability' && e.sourceRecordId === v.vin,
       );
       bits.push(
-        ev?.verified
-          ? tr(
-              t.lang,
-              "It's showing as available in the dealership's current inventory.",
-              'Aparece disponible en el inventario actual de la agencia.',
-            )
-          : tr(
-              t.lang,
-              "I can't confirm it's still available — the team will double-check.",
-              'No puedo confirmar que siga disponible — el equipo lo verificará.',
-            ),
+        isListedUnit(v)
+          ? await this.listedNote(t, v)
+          : ev?.verified
+            ? tr(
+                t.lang,
+                "It's showing as available in the dealership's current inventory.",
+                'Aparece disponible en el inventario actual de la agencia.',
+              )
+            : tr(
+                t.lang,
+                "I can't confirm it's still available — the team will double-check.",
+                'No puedo confirmar que siga disponible — el equipo lo verificará.',
+              ),
       );
     }
     const answered = bits.filter(Boolean);
@@ -7325,7 +7527,7 @@ export class ChatOrchestrator {
       v.stock || v.simulated
         ? ` (${[v.stock ? `stock ${v.stock}` : null, v.simulated ? tr(t.lang, 'demo vehicle', 'vehículo de demostración') : null].filter(Boolean).join(', ')})`
         : '';
-    if (v.status !== 'AVAILABLE' && v.status !== 'IN_TRANSIT') {
+    if (!isCustomerSellable(v)) {
       t.answers.push(
         tr(
           t.lang,
@@ -7343,11 +7545,17 @@ export class ChatOrchestrator {
             `We can get the process started on the ${label}${stockNote}${demo}. It’s marked in transit, so the sales team needs to confirm when it arrives before anyone can drive it or take it home.`,
             `Podemos empezar el proceso del ${label}${stockNote}${demo}. Aparece en tránsito, así que el equipo de ventas tiene que confirmar cuándo llega antes de manejarlo o llevárselo.`,
           )
-        : tr(
-            t.lang,
-            `Let’s get it started on the ${label}${stockNote}${demo}. It shows as in stock — the sales team will confirm it and walk you through the paperwork.`,
-            `Empecemos con el ${label}${stockNote}${demo}. Aparece en inventario — el equipo de ventas lo confirma y le guía con los papeles.`,
-          ),
+        : isListedUnit(v)
+          ? tr(
+              t.lang,
+              `Let’s get it started on the ${label}${stockNote}${demo}. It’s listed in the store’s current inventory — the sales team will confirm it’s there and walk you through the paperwork.`,
+              `Empecemos con el ${label}${stockNote}${demo}. Aparece en el inventario actual de la agencia — el equipo de ventas confirma que esté ahí y le guía con los papeles.`,
+            )
+          : tr(
+              t.lang,
+              `Let’s get it started on the ${label}${stockNote}${demo}. It shows as in stock — the sales team will confirm it and walk you through the paperwork.`,
+              `Empecemos con el ${label}${stockNote}${demo}. Aparece en inventario — el equipo de ventas lo confirma y le guía con los papeles.`,
+            ),
     );
     this.signal(t, 'purchase_ready');
     if (
@@ -8991,7 +9199,7 @@ export class ChatOrchestrator {
       });
     }
     // CRM writeback is capability-gated and durable (outbox) — never a fake sync.
-    await this.crmSync.onLeadChanged(
+    const routed = await this.crmSync.onLeadChanged(
       t.tenantId,
       t.locationId,
       lead.id,
@@ -9001,19 +9209,32 @@ export class ChatOrchestrator {
     if (sp && hasContact) {
       sp.promised = true;
       const store = await this.prisma.tenant
-        .findUnique({ where: { id: t.tenantId }, select: { name: true } })
+        .findUnique({
+          where: { id: t.tenantId },
+          select: { name: true, slug: true },
+        })
         .catch(() => null);
-      const via = st.contact.phone
-        ? tr(t.lang, 'by phone', 'por teléfono')
-        : tr(t.lang, 'by email', 'por correo');
-      // The lead is queued for this store's CRM; it is not yet confirmed as received or
-      // picked up, so say "on its way", never "confirmed" or "someone has been notified".
+      // "On its way" only when a delivery to this store was really queued; a saved lead with
+      // no route is called saved, with the store's own verified number. Neither wording says
+      // the store has received it, confirmed it or been notified.
+      const queued = routed?.queued === true;
+      const dept =
+        st.department === 'service' || st.department === 'parts'
+          ? st.department
+          : 'sales';
+      const phone = queued
+        ? null
+        : ((store?.slug
+            ? dealerDirectoryFor(store.slug)?.self?.phones[dept]
+            : null) ?? (await this.locationPhone(t).catch(() => null)));
       t.narration.push(
-        tr(
-          t.lang,
-          `Thanks, ${st.contact.firstName}. Your request is on its way to ${store?.name ? `${store.name}'s` : 'the'} team, and they'll follow up ${via}.`,
-          `Gracias, ${st.contact.firstName}. Su solicitud va en camino al equipo${store?.name ? ` de ${store.name}` : ''}, y le darán seguimiento ${via}.`,
-        ),
+        leadHandoffLine(t.lang === 'es' ? 'es' : 'en', {
+          firstName: st.contact.firstName ?? '',
+          storeName: store?.name ?? null,
+          via: st.contact.phone ? 'phone' : 'email',
+          queued,
+          phone: phone || null,
+        }),
       );
       t.lockReply = true;
       void this.analytics.trackEvent(
@@ -9593,11 +9814,8 @@ export class ChatOrchestrator {
     }
     // Listed vAuto units (no availability field from the vendor) are never called in stock or
     // available, whichever lane wrote the text; the store confirms availability.
-    if (
-      vautoListingOnly() &&
-      t.vehicles?.some((v) => v.status === 'PENDING_RECONCILIATION')
-    ) {
-      const listed = listedWording(reply, t.lang === 'es' ? 'es' : 'en');
+    {
+      const listed = this.applyListedWording(t, reply);
       if (listed !== reply) {
         reply = listed;
         segments = [reply];

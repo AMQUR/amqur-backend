@@ -10,7 +10,11 @@ import {
 } from '../../common/security/sensitive-data';
 import { isProductionTier } from '../../config/deployment-tier';
 import { evaluateExpression, formatNumber, loanPayment } from './calculator';
-import { checkConversationReply } from './reply-guard';
+import {
+  calculateInputSourced,
+  checkConversationReply,
+  numbersAllSourced,
+} from './reply-guard';
 import { handoffReceiver } from '../../escalations/handoff-receiver';
 import { vautoListingOnly } from '../../integrations/vauto/customer-inventory-policy';
 
@@ -136,6 +140,12 @@ export function redactKeepingStoreContacts(
     (_, i: string) => kept[Number(i)] ?? '',
   );
 }
+
+/** Wall-clock budget for one conversation answer, and how many first attempts it may make. */
+const ANSWER_BUDGET_MS = 60_000;
+const MAX_ATTEMPTS = 2;
+/** A retry with less time left than this could not finish a reply. */
+const MIN_RETRY_WINDOW_MS = 5_000;
 
 /**
  * The general-purpose conversation lane.
@@ -749,6 +759,7 @@ export class OpenConversationService {
     // The server-built context (verified store facts, published documents, journey) rides in
     // the system channel: the router redacts phone numbers and emails from MESSAGES before
     // egress, which is right for what customers type and wrong for the store's own directory.
+    const context = this.contextBlock(id, input);
     const system = `${OpenConversationService.systemPrompt(
       id,
       hasInventoryTool,
@@ -760,7 +771,7 @@ export class OpenConversationService {
         stores: input.directoryStores ?? [],
       },
       input.teamReachable ?? handoffReceiver() !== null,
-    )}\n\n${this.contextBlock(id, input)}`;
+    )}\n\n${context}`;
     const storeContacts = [
       ...new Set([
         ...id.contacts,
@@ -781,6 +792,56 @@ export class OpenConversationService {
     const listingOnly =
       vautoListingOnly() &&
       (input.extraTools ?? []).some((x) => x.name === 'search_inventory');
+    // Where a payment, rate or price figure may come from: what the CUSTOMER typed, the
+    // server-built context, and tool results. A loan_payment or calculate result counts only
+    // when every number the model fed it is itself sourced (and, for calculate, the
+    // expression is plain arithmetic): running a tool on a price or rate the model picked
+    // does not turn that figure into the customer's. Earlier assistant rows are not a source.
+    const figureSources: string[] = [
+      ...input.transcript
+        .filter((m) => m.role === 'USER')
+        .map((m) => m.content),
+      context,
+    ];
+    // Calculator results never source a payment, price or rate (see the reply guard).
+    const arithmeticSources: string[] = [];
+    const localTools = [...this.tools(), ...(input.extraTools ?? [])].map(
+      (tool): LlmLocalTool => ({
+        ...tool,
+        run: async (args) => {
+          const out = await tool.run(args);
+          if (tool.name === 'calculate') {
+            if (
+              calculateInputSourced(
+                String(args.expression ?? ''),
+                figureSources,
+              )
+            )
+              arithmeticSources.push(out);
+            return out;
+          }
+          // Server reads (inventory, store links) return server data.
+          if (
+            tool.name !== 'loan_payment' ||
+            numbersAllSourced(JSON.stringify(args), figureSources)
+          )
+            figureSources.push(out);
+          else
+            this.metrics.increment(
+              'chat.open_conversation.unsourced_tool_input',
+            );
+          return out;
+        },
+      }),
+    );
+    const guard = (reply: string) =>
+      checkConversationReply(reply, {
+        confirmedInContext,
+        teamReachable,
+        listingOnly,
+        figureSources,
+        arithmeticSources,
+      });
     // Streaming gate: text reaches the client one finished sentence at a time, and only after
     // that sentence passed the reply guard. A rejected sentence stops the stream and retracts
     // what was shown; the reply is then repaired (unstreamed) or handed to the tool lane.
@@ -801,13 +862,7 @@ export class OpenConversationService {
       const chunk = held.slice(0, cut);
       if (!chunk) return;
       if (!final && (chunk.match(/```/g) ?? []).length % 2 === 1) return;
-      if (
-        !checkConversationReply(chunk, {
-          confirmedInContext,
-          teamReachable,
-          listingOnly,
-        }).ok
-      ) {
+      if (!guard(chunk).ok) {
         blocked = true;
         held = '';
         this.metrics.increment('chat.open_conversation.stream_blocked');
@@ -841,6 +896,8 @@ export class OpenConversationService {
           release(false);
         }
       : undefined;
+    // One budget for the whole answer — first try, the single retry and a repair included.
+    const deadline = Date.now() + ANSWER_BUDGET_MS;
     const call = (extra: LlmMessage[], stream: boolean) =>
       this.router.route({
         system,
@@ -848,10 +905,10 @@ export class OpenConversationService {
         modelByProvider: this.tierModels('conversation'),
         effort: this.effortFor(lastUser),
         maxTokens: 4000,
-        timeoutMs: 90_000,
+        timeoutMs: Math.max(1_000, deadline - Date.now()),
         promptVersion: OPEN_CONVERSATION_PROMPT_VERSION,
         tenantId: input.tenantId,
-        localTools: [...this.tools(), ...(input.extraTools ?? [])],
+        localTools,
         // Assistant rows were already redacted above (store allow-list); the router still
         // redacts every customer row.
         redactRoles: 'user',
@@ -864,7 +921,8 @@ export class OpenConversationService {
     let first = await call([], true).catch(() => null);
     for (
       let attempt = 1;
-      attempt <= 3 &&
+      attempt < MAX_ATTEMPTS &&
+      deadline - Date.now() > MIN_RETRY_WINDOW_MS &&
       !first?.ok &&
       !held &&
       !released &&
@@ -894,11 +952,7 @@ export class OpenConversationService {
     let text = first.result.text.trim();
     let repaired = false;
     const toolsUsed = [...(first.result.toolsUsed ?? [])];
-    const verdict = checkConversationReply(text, {
-      confirmedInContext,
-      teamReachable,
-      listingOnly,
-    });
+    const verdict = guard(text);
     if (!verdict.ok) {
       // The streamed text is replaced by the final envelope, so a corrected reply wins.
       this.metrics.increment('chat.open_conversation.guard_rejected');
@@ -916,14 +970,7 @@ export class OpenConversationService {
         false,
       ).catch(() => null);
       const fixed = second?.ok ? second.result.text.trim() : '';
-      if (
-        fixed &&
-        checkConversationReply(fixed, {
-          confirmedInContext,
-          teamReachable,
-          listingOnly,
-        }).ok
-      ) {
+      if (fixed && guard(fixed).ok) {
         text = fixed;
         repaired = true;
         toolsUsed.push(...(second?.ok ? (second.result.toolsUsed ?? []) : []));

@@ -47,6 +47,35 @@ describe('specialist lead: natural contact collection', () => {
     return { say, leads, cid: () => cid };
   };
 
+  /**
+   * The promise must match what the system did: "on its way" only when a delivery to the store
+   * was queued for this lead (an ADF delivery row, or the generic CRM webhook); otherwise the
+   * request is called saved, never on its way.
+   */
+  const expectHandoff = async (
+    reply: string,
+    leadId: string,
+    via: 'phone' | 'email',
+  ) => {
+    const deliveries = await ctx.prisma.leadDelivery.count({
+      where: { tenantId: d.tenantId, leadId },
+    });
+    const queued = deliveries > 0 || !!process.env.CRM_WEBHOOK_URL?.trim();
+    if (queued)
+      expect(reply).toMatch(
+        new RegExp(
+          `on its way to .*team, and they'll follow up by ${via}\\.`,
+          'i',
+        ),
+      );
+    else {
+      expect(reply).toMatch(
+        /I've saved your request for .*team\. I can't confirm it has reached them yet/i,
+      );
+      expect(reply).not.toMatch(/on its way|follow up/i);
+    }
+  };
+
   beforeAll(async () => {
     ctx = await createE2eApp();
     d = await seedDemoDealer(ctx.app, ctx.prisma, 'specialist-lead', {});
@@ -74,12 +103,11 @@ describe('specialist lead: natural contact collection', () => {
     expect(await c.leads()).toHaveLength(0);
 
     const r4 = await c.say('312-555-0142');
-    expect(r4.reply).toMatch(
-      /Thanks, Maria\. Your request is on its way to .*team, and they'll follow up by phone\./,
-    );
+    expect(r4.reply).toMatch(/^Thanks, Maria\./);
     expect(r4.reply).not.toMatch(/confirmed|sent|booked/i);
     const leads = await c.leads();
     expect(leads).toHaveLength(1);
+    await expectHandoff(r4.reply, leads[0].id, 'phone');
     expect(leads[0]).toMatchObject({
       firstName: 'Maria',
       lastName: 'Garcia',
@@ -88,7 +116,7 @@ describe('specialist lead: natural contact collection', () => {
 
     // Later turns never create a second lead or repeat the promise.
     const r5 = await c.say('thanks!');
-    expect(r5.reply).not.toMatch(/on its way to/i);
+    expect(r5.reply).not.toMatch(/on its way to|saved your request/i);
     expect(await c.leads()).toHaveLength(1);
   });
 
@@ -110,11 +138,10 @@ describe('specialist lead: natural contact collection', () => {
     expect(r1.reply).toMatch(/name/i);
     await c.say('Omar Haddad');
     const done = await c.say('omar.haddad@example.com');
-    expect(done.reply).toMatch(
-      /on its way to .*team, and they'll follow up by email/i,
-    );
     expect(done.reply).not.toMatch(/confirmed|picked it up|connected you/i);
-    expect(await c.leads()).toHaveLength(1);
+    const made = await c.leads();
+    expect(made).toHaveLength(1);
+    await expectHandoff(done.reply, made[0].id, 'email');
     const conv = await ctx.prisma.conversation.findFirstOrThrow({
       where: { tenantId: d.tenantId, externalKey: c.cid() },
       select: { id: true },
@@ -133,11 +160,9 @@ describe('specialist lead: natural contact collection', () => {
     expect(r.reply).toMatch(/last name/i);
     expect(await c.leads()).toHaveLength(0);
     const r2 = await c.say('Lee');
-    expect(r2.reply).toMatch(
-      /on its way to .*team, and they'll follow up by email/i,
-    );
     const leads = await c.leads();
     expect(leads).toHaveLength(1);
+    await expectHandoff(r2.reply, leads[0].id, 'email');
     expect(leads[0]).toMatchObject({
       firstName: 'Sam',
       lastName: 'Lee',
@@ -151,11 +176,9 @@ describe('specialist lead: natural contact collection', () => {
     await c.say('Pat');
     const r = await c.say("I'd rather not say, my number is 312-555-0177");
     expect(r.reply).not.toMatch(/last name/i);
-    expect(r.reply).toMatch(
-      /on its way to .*team, and they'll follow up by phone/i,
-    );
     const leads = await c.leads();
     expect(leads).toHaveLength(1);
+    await expectHandoff(r.reply, leads[0].id, 'phone');
     expect(leads[0].lastName).toBeNull();
   });
 
@@ -175,11 +198,9 @@ describe('specialist lead: natural contact collection', () => {
     if (!/phone number or email/i.test(r.reply))
       throw new Error(log.join('\n---\n'));
     const done = await say('alex.rivera@example.com');
-    expect(done.reply).toMatch(
-      /on its way to .*team, and they'll follow up by email/i,
-    );
     const leads = await c.leads();
     expect(leads).toHaveLength(1);
+    await expectHandoff(done.reply, leads[0].id, 'email');
     expect(leads[0]).toMatchObject({
       firstName: 'Alex',
       lastName: 'Rivera',
