@@ -1,4 +1,5 @@
 import {
+  unsourcedFinanceFigure,
   checkConversationReply,
   calculateInputSourced,
   claimsStock,
@@ -365,5 +366,39 @@ describe('numbersAllSourced (tool arguments)', () => {
     expect(numbersAllSourced('30000 * 6.9 / 100 / 12', said, [12, 100])).toBe(
       true,
     );
+  });
+});
+
+describe('figures cannot be assembled from incidental context numbers', () => {
+  // A context carries dates, times, addresses and phone digits; none of them is a price.
+  const context = [
+    'Today is Dec 10, 2026, 6:56 AM. Store phone 555-0100. Open 9 to 495.',
+  ];
+
+  it('rejects a monthly payment that only matches a sum or difference of context numbers', () => {
+    // 555 - 56 = 499, but no source states $499.
+    expect(
+      unsourcedFinanceFigure('That would be about $499 a month.', context),
+    ).toBe(true);
+    expect(unsourcedFinanceFigure('Serían unos $499 al mes.', context)).toBe(
+      true,
+    );
+  });
+
+  it('rejects a price built from a year and phone digits', () => {
+    // 2026 + 555 = 2581.
+    expect(unsourcedFinanceFigure('The price is $2,581.', context)).toBe(true);
+  });
+
+  it('rejects a monthly payment inferred by subtracting two customer amounts', () => {
+    const said = ['It is $30,000 and I have $29,501 saved.'];
+    expect(unsourcedFinanceFigure('So $499 a month.', said)).toBe(true);
+  });
+
+  it('still accepts a plain difference of two amounts the customer gave', () => {
+    const said = ['It is $30,000 and I have $3,000 down.'];
+    expect(
+      unsourcedFinanceFigure('$30,000 minus $3,000 down leaves $27,000.', said),
+    ).toBe(false);
   });
 });

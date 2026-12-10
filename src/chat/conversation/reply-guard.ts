@@ -232,9 +232,14 @@ export function unsourcedFinanceFigure(
   // Dollar figures may be rounded to the dollar, or be a plain sum or difference of two
   // known amounts ("$30,000 minus $3,000 leaves $27,000").
   const near = (n: number) => known.some((k) => Math.abs(k - n) < 1);
+  // Only amounts of $1,000 or more combine, and never a year: the context also carries dates,
+  // times and phone digits, and two of those can add up to any small figure.
+  const amounts = known.filter(
+    (k) => k >= 1000 && !(Number.isInteger(k) && k >= 1900 && k <= 2100),
+  );
   const derived = (n: number) =>
-    known.some((a) =>
-      known.some((b) => Math.abs(a + b - n) < 1 || Math.abs(a - b - n) < 1),
+    amounts.some((a) =>
+      amounts.some((b) => Math.abs(a + b - n) < 1 || Math.abs(a - b - n) < 1),
     );
   for (const s of sentences(reply)) {
     const inContext = MONTHLY_CONTEXT.test(s) || FINANCE_WORDS.test(s);
@@ -242,7 +247,9 @@ export function unsourcedFinanceFigure(
       const n = toNumber(m[1]);
       if (!Number.isFinite(n)) continue;
       if (n < VEHICLE_SCALE && !inContext) continue;
-      if (near(n) || derived(n)) continue;
+      // A monthly payment is never a sum we infer: it is the customer's own number or a
+      // loan_payment result, stated as given.
+      if (near(n) || (!MONTHLY_CONTEXT.test(s) && derived(n))) continue;
       if (!inContext && computed.some((k) => Math.abs(k - n) < 1)) continue;
       return true;
     }
