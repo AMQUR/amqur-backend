@@ -41,7 +41,14 @@ function loose<T extends object>(over: Record<string, unknown> = {}): T {
   }) as T;
 }
 
-function harness(vehicle: InventoryVehicle | null, lang: 'en' | 'es') {
+function harness(
+  vehicle: InventoryVehicle | null,
+  lang: 'en' | 'es',
+  over: {
+    deps?: Record<number, unknown>;
+    prisma?: Record<string, unknown>;
+  } = {},
+) {
   const inventory = loose<Record<string, jest.Mock>>({
     getVehicleByVin: jest.fn(async () => vehicle),
     getVehicleByStock: jest.fn(async () => vehicle),
@@ -67,6 +74,7 @@ function harness(vehicle: InventoryVehicle | null, lang: 'en' | 'es') {
   const metrics = loose({ increment: jest.fn() });
   const prisma = loose({
     conversation: { findFirst: jest.fn(async () => null) },
+    ...over.prisma,
   });
   const deps: unknown[] = Array.from({ length: 31 }, () => loose());
   deps[0] = prisma;
@@ -76,6 +84,7 @@ function harness(vehicle: InventoryVehicle | null, lang: 'en' | 'es') {
   deps[19] = evidenceSvc;
   deps[20] = analytics;
   deps[21] = metrics;
+  for (const [i, d] of Object.entries(over.deps ?? {})) deps[Number(i)] = d;
   const Ctor = ChatOrchestrator as unknown as new (
     ...a: unknown[]
   ) => Record<string, AnyFn>;
@@ -397,5 +406,90 @@ describe.each(['en', 'es'] as const)('inventory counts (%s)', (lang) => {
       lang === 'es' ? /20 nuevos, 8 usados/ : /20 new, 8 used/,
     );
     expect(text).not.toMatch(/\b6 (?:opciones|Wranglers)\b/);
+  });
+});
+
+describe('lead hand-off wording follows the real delivery outcome', () => {
+  // Constructor positions of the collaborators syncLead talks to.
+  const LEADS = 12;
+  const CRM_SYNC = 23;
+  function leadTurn(
+    lang: 'en' | 'es',
+    outcome: { queued: boolean; routes: string[] } | undefined,
+    tenant: { name: string; slug: string },
+  ) {
+    const onLeadChanged = jest.fn(async () => outcome);
+    const h = harness(null, lang, {
+      deps: {
+        [LEADS]: loose({
+          upsertJourneyLead: jest.fn(async () => ({ id: 'lead-1' })),
+        }),
+        [CRM_SYNC]: loose({ onLeadChanged }),
+      },
+      prisma: {
+        tenant: { findUnique: jest.fn(async () => tenant) },
+        location: { findFirst: jest.fn(async () => ({ phone: '555-0100' })) },
+        appointment: { updateMany: jest.fn(async () => ({ count: 0 })) },
+      },
+    });
+    h.st.contact = { firstName: 'Sam', lastName: 'Rivera', phone: '555-0101' };
+    h.st.signals = ['handoff_requested'];
+    h.st.specialist = { reason: 'callback', promised: false } as never;
+    return { ...h, onLeadChanged };
+  }
+  const OTHER = { name: 'Store A', slug: 'store-a' };
+
+  it.each([
+    ['en', /on its way to Store A's team, and they'll follow up by phone/],
+    [
+      'es',
+      /va en camino al equipo de Store A, y le darán seguimiento por teléfono/,
+    ],
+  ] as const)(
+    '%s: "on its way" when a delivery was queued',
+    async (lang, re) => {
+      const { orch, t, said, st } = leadTurn(
+        lang,
+        { queued: true, routes: ['adf'] },
+        OTHER,
+      );
+      await orch.syncLead(t);
+      expect(said()).toMatch(re);
+      expect(st.specialist).toMatchObject({ promised: true });
+    },
+  );
+
+  it.each([
+    ['en', { queued: false, routes: [] }],
+    ['es', { queued: false, routes: [] }],
+    // An older collaborator that reports nothing is treated as nothing queued.
+    ['en', undefined],
+  ] as const)(
+    '%s: "saved" and the store phone when nothing was queued (%j)',
+    async (lang, outcome) => {
+      const { orch, t, said } = leadTurn(
+        lang,
+        outcome && { queued: outcome.queued, routes: [...outcome.routes] },
+        OTHER,
+      );
+      await orch.syncLead(t);
+      expect(said()).not.toMatch(/on its way|en camino|follow up|seguimiento/i);
+      expect(said()).toMatch(
+        lang === 'es'
+          ? /Guardé su solicitud para el equipo de Store A\. Aún no puedo confirmar que la hayan recibido, así que lo más seguro es llamar al 555-0100\./
+          : /I've saved your request for Store A's team\. I can't confirm it has reached them yet, so the surest way is to call 555-0100\./,
+      );
+    },
+  );
+
+  it('uses the verified directory phone of this store, not another rooftop', async () => {
+    const { orch, t, said } = leadTurn(
+      'en',
+      { queued: false, routes: [] },
+      { name: 'Dial Chevy of Chicago', slug: 'dial-chevy-of-chicago' },
+    );
+    await orch.syncLead(t);
+    expect(said()).toContain('call 773-423-3000.');
+    expect(said()).not.toContain('555-0100');
   });
 });

@@ -132,6 +132,14 @@ describe('stock claims under listed mode', () => {
       'es',
       'Gracias, Sam. Su solicitud va en camino al equipo de Store A, y le darán seguimiento por teléfono.',
     ],
+    [
+      'en',
+      "Thanks, Sam. I've saved your request for Store A's team. I can't confirm it has reached them yet, so the surest way is to call 555-0100.",
+    ],
+    [
+      'es',
+      'Gracias, Sam. Guardé su solicitud para el equipo de Store A. Aún no puedo confirmar que la hayan recibido, así que lo más seguro es llamar al 555-0100.',
+    ],
     ['es', 'No puedo decirle que esté en existencia; la agencia lo verifica.'],
     ['es', 'Esa versión no está disponible en esta agencia.'],
     ['es', 'Estoy disponible para ayudarle con otra pregunta.'],

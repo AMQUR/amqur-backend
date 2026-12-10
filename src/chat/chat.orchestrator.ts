@@ -44,6 +44,7 @@ import {
 } from '../locations/store-hours.service';
 import { EscalationsService } from '../escalations/escalations.service';
 import { handoffReceiver } from '../escalations/handoff-receiver';
+import { leadHandoffLine } from './dialogue/lead-handoff-line';
 import {
   conditionSplit,
   withInventoryCounts,
@@ -9198,7 +9199,7 @@ export class ChatOrchestrator {
       });
     }
     // CRM writeback is capability-gated and durable (outbox) — never a fake sync.
-    await this.crmSync.onLeadChanged(
+    const routed = await this.crmSync.onLeadChanged(
       t.tenantId,
       t.locationId,
       lead.id,
@@ -9208,19 +9209,32 @@ export class ChatOrchestrator {
     if (sp && hasContact) {
       sp.promised = true;
       const store = await this.prisma.tenant
-        .findUnique({ where: { id: t.tenantId }, select: { name: true } })
+        .findUnique({
+          where: { id: t.tenantId },
+          select: { name: true, slug: true },
+        })
         .catch(() => null);
-      const via = st.contact.phone
-        ? tr(t.lang, 'by phone', 'por teléfono')
-        : tr(t.lang, 'by email', 'por correo');
-      // The lead is queued for this store's CRM; it is not yet confirmed as received or
-      // picked up, so say "on its way", never "confirmed" or "someone has been notified".
+      // "On its way" only when a delivery to this store was really queued; a saved lead with
+      // no route is called saved, with the store's own verified number. Neither wording says
+      // the store has received it, confirmed it or been notified.
+      const queued = routed?.queued === true;
+      const dept =
+        st.department === 'service' || st.department === 'parts'
+          ? st.department
+          : 'sales';
+      const phone = queued
+        ? null
+        : ((store?.slug
+            ? dealerDirectoryFor(store.slug)?.self?.phones[dept]
+            : null) ?? (await this.locationPhone(t).catch(() => null)));
       t.narration.push(
-        tr(
-          t.lang,
-          `Thanks, ${st.contact.firstName}. Your request is on its way to ${store?.name ? `${store.name}'s` : 'the'} team, and they'll follow up ${via}.`,
-          `Gracias, ${st.contact.firstName}. Su solicitud va en camino al equipo${store?.name ? ` de ${store.name}` : ''}, y le darán seguimiento ${via}.`,
-        ),
+        leadHandoffLine(t.lang === 'es' ? 'es' : 'en', {
+          firstName: st.contact.firstName ?? '',
+          storeName: store?.name ?? null,
+          via: st.contact.phone ? 'phone' : 'email',
+          queued,
+          phone: phone || null,
+        }),
       );
       t.lockReply = true;
       void this.analytics.trackEvent(
