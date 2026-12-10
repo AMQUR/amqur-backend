@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ForbiddenException,
   Injectable,
   UnauthorizedException,
@@ -74,8 +75,23 @@ export class UsersService {
   }
 
   async create(dto: CreateUserDto & { tenantId: string }, actor: AuthUser) {
-    if (actor.role !== 'SUPER_ADMIN' && dto.role === Role.SUPER_ADMIN) {
-      throw new ForbiddenException('Cannot assign SUPER_ADMIN');
+    // Only the platform owner mints administrators here: a tenant ADMIN creating a second
+    // ADMIN with a password of their choosing would be an unaccountable twin of themselves.
+    if (
+      actor.role !== 'SUPER_ADMIN' &&
+      (dto.role === Role.SUPER_ADMIN || dto.role === Role.ADMIN)
+    ) {
+      throw new ForbiddenException(`Cannot assign ${dto.role}`);
+    }
+
+    if (dto.locationId) {
+      const location = await this.prisma.location.findFirst({
+        where: { id: dto.locationId, tenantId: dto.tenantId },
+        select: { id: true },
+      });
+      if (!location) {
+        throw new BadRequestException('Location not found for tenant');
+      }
     }
 
     const email = dto.email.toLowerCase();
