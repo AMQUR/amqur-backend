@@ -296,7 +296,9 @@ describe('OpenConversationService', () => {
       const good = make({
         replies: [{ text: grounded, toolsUsed: ['loan_payment'] }],
       });
-      good.router.route.mockImplementationOnce(async (p: LlmGenerateParams) => {
+      good.router.route.mockImplementationOnce((async (
+        p: LlmGenerateParams,
+      ) => {
         good.calls.push(p);
         await p.localTools
           ?.find((x) => x.name === 'loan_payment')
@@ -317,7 +319,7 @@ describe('OpenConversationService', () => {
             toolsUsed: ['loan_payment'],
           },
         };
-      });
+      }) as never);
       const ok = await good.svc.answer({
         ...base,
         lang,
