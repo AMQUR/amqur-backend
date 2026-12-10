@@ -5,6 +5,7 @@ import { AuthService } from './auth.service';
 const NO_LOCKOUT = {
   getCounter: async () => 0,
   incrBy: async () => 1,
+  setJson: async () => undefined,
 };
 import { Role } from '@prisma/client';
 

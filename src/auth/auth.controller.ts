@@ -1,4 +1,5 @@
-import { Body, Controller, Param, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Param, Post, Req, UseGuards } from '@nestjs/common';
+import type { Request } from 'express';
 import { IsOptional, IsString, Length } from 'class-validator';
 import { Throttle } from '@nestjs/throttler';
 import { AuthService } from './auth.service';
@@ -11,6 +12,7 @@ import { Roles } from '../common/decorators/roles.decorator';
 import { RolesGuard } from './guards/roles.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import type { AuthUser } from '../common/decorators/current-user.decorator';
+import { clientIp } from '../common/guards/throttle-tracker';
 
 class MfaVerifyDto {
   @IsString() @Length(10, 2000) mfa_token!: string;
@@ -41,8 +43,8 @@ export class AuthController {
   @Public()
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @Post('login')
-  login(@Body() dto: LoginDto) {
-    return this.authService.login(dto);
+  login(@Body() dto: LoginDto, @Req() req: Request) {
+    return this.authService.login(dto, clientIp(req));
   }
 
   @Public()
@@ -61,16 +63,20 @@ export class AuthController {
   @Public()
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('mfa/verify')
-  verifyMfa(@Body() dto: MfaVerifyDto) {
-    return this.authService.verifyMfa(dto.mfa_token, dto.code);
+  verifyMfa(@Body() dto: MfaVerifyDto, @Req() req: Request) {
+    return this.authService.verifyMfa(dto.mfa_token, dto.code, clientIp(req));
   }
 
   @UseGuards(RolesGuard)
   @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER', 'STAFF')
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('mfa/setup')
-  setupMfa(@CurrentUser() user: AuthUser, @Body() dto: MfaSetupDto) {
-    return this.authService.setupMfa(user.sub, dto?.code);
+  setupMfa(
+    @CurrentUser() user: AuthUser,
+    @Body() dto: MfaSetupDto,
+    @Req() req: Request,
+  ) {
+    return this.authService.setupMfa(user.sub, dto?.code, clientIp(req));
   }
 
   @UseGuards(RolesGuard)

@@ -83,6 +83,16 @@ function harness(userOverrides: Row = {}) {
       }),
       count: jest.fn(async () => 0),
     },
+    // The atomic recovery-code spend: UPDATE … array_remove(…) WHERE id AND code = ANY(…).
+    $executeRaw: jest.fn(
+      async (_sql: TemplateStringsArray, h: string, id: string) => {
+        if (id !== user.id || !user.mfaRecoveryHashes.includes(h)) return 0;
+        user.mfaRecoveryHashes = user.mfaRecoveryHashes.filter(
+          (x: string) => x !== h,
+        );
+        return 1;
+      },
+    ),
     refreshToken: {
       create: jest.fn(async ({ data }: Row) => {
         const row = {
@@ -129,7 +139,7 @@ function harness(userOverrides: Row = {}) {
   const vault = {
     isReady: () => true,
     encrypt: (s: string) => ({ ciphertext: s, iv: 'iv', authTag: 'tag' }),
-    decrypt: (p: { ciphertext: string }) => p.ciphertext,
+    decrypt: jest.fn((p: { ciphertext: string }) => p.ciphertext),
   };
   const counters = new Map<string, number>();
   const cache = {
@@ -138,6 +148,9 @@ function harness(userOverrides: Row = {}) {
       return counters.get(k)!;
     }),
     getCounter: jest.fn(async (k: string) => counters.get(k) ?? 0),
+    setJson: jest.fn(async (k: string, v: unknown) => {
+      counters.set(k, Number(v));
+    }),
   };
   const svc = new AuthService(
     prisma as never,
@@ -146,6 +159,9 @@ function harness(userOverrides: Row = {}) {
     vault as never,
     cache as never,
   );
+  const sleep = jest
+    .spyOn(svc as never as { sleep: (ms: number) => Promise<void> }, 'sleep')
+    .mockResolvedValue(undefined);
   const sha = (raw: string) =>
     crypto.createHash('sha256').update(raw).digest('hex');
   const seedToken = (raw: string, createdAt: Date) =>
@@ -162,6 +178,9 @@ function harness(userOverrides: Row = {}) {
   return {
     svc,
     jwt,
+    prisma,
+    vault,
+    sleep,
     user,
     tokens,
     audits,
@@ -349,11 +368,15 @@ describe('AuthService: per-account lockout', () => {
     h: ReturnType<typeof harness>,
     password: string,
     email?: string,
+    ip?: string,
   ) =>
-    h.svc.login({
-      email: email ?? 'staff@example.invalid',
-      password,
-    } as never);
+    h.svc.login(
+      {
+        email: email ?? 'staff@example.invalid',
+        password,
+      } as never,
+      ip,
+    );
 
   it('locks password login after 5 failures, even for the correct password', async () => {
     const h = harness();
@@ -457,5 +480,159 @@ describe('AuthService: per-account lockout', () => {
     for (let i = 0; i < 5; i++)
       await h.svc.setupMfa('u1', '000000').catch(() => undefined);
     await tooMany(h.svc.setupMfa('u1', totp(h.secret)));
+  });
+
+  it('the lock is per client address: failures elsewhere do not lock the owner out', async () => {
+    const h = harness();
+    for (let i = 0; i < 6; i++)
+      await login(h, 'wrong-password', undefined, '203.0.113.9').catch(
+        () => undefined,
+      );
+    await tooMany(login(h, 'correct-password', undefined, '203.0.113.9'));
+    await expect(
+      login(h, 'correct-password', undefined, '198.51.100.7'),
+    ).resolves.toHaveProperty('access_token');
+    for (const key of h.counters.keys())
+      expect(key).not.toMatch(/203\.0\.113|198\.51\.100/);
+  });
+
+  it('a successful sign-in resets the counters', async () => {
+    const h = harness();
+    for (let round = 0; round < 3; round++) {
+      for (let i = 0; i < 4; i++)
+        await expect(login(h, 'wrong-password')).rejects.toBeInstanceOf(
+          UnauthorizedException,
+        );
+      await expect(login(h, 'correct-password')).resolves.toHaveProperty(
+        'access_token',
+      );
+    }
+  });
+
+  it('parallel guesses cannot slip past the limit: the attempt is reserved before the check', async () => {
+    const h = harness();
+    const results = await Promise.allSettled(
+      Array.from({ length: 20 }, () => login(h, 'wrong-password')),
+    );
+    const statuses = results.map(
+      (r) => (r as PromiseRejectedResult).reason.getStatus() as number,
+    );
+    expect(statuses.filter((x) => x === 401)).toHaveLength(5);
+    expect(statuses.filter((x) => x === 429)).toHaveLength(15);
+    expect(h.prisma.user.findMany).toHaveBeenCalledTimes(5);
+  });
+
+  it('many addresses guessing one account slow it down but never lock its owner out', async () => {
+    const h = harness();
+    for (let i = 0; i < 14; i++)
+      await expect(
+        login(h, 'wrong-password', undefined, `203.0.113.${i}`),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+    // Attempts 11..14 across all addresses were delayed, progressively and bounded.
+    expect(h.sleep.mock.calls.map((c) => c[0])).toEqual([250, 500, 750, 1000]);
+    await expect(
+      login(h, 'correct-password', undefined, '198.51.100.7'),
+    ).resolves.toHaveProperty('access_token');
+    h.sleep.mockClear();
+    for (let i = 0; i < 40; i++)
+      await login(h, 'wrong-password', undefined, `192.0.2.${i}`).catch(
+        () => undefined,
+      );
+    expect(Math.max(...h.sleep.mock.calls.map((c) => c[0]))).toBe(3000);
+  });
+
+  it('the MFA lock is per client address, and a correct code resets it', async () => {
+    const h = enrolled();
+    for (let round = 0; round < 2; round++) {
+      const t = await challenge(h);
+      for (let i = 0; i < 3; i++)
+        await h.svc
+          .verifyMfa(t, '000000', '203.0.113.9')
+          .catch(() => undefined);
+    }
+    await tooMany(
+      h.svc.verifyMfa(await challenge(h), totp(h.secret), '203.0.113.9'),
+    );
+    await expect(
+      h.svc.verifyMfa(await challenge(h), totp(h.secret), '198.51.100.7'),
+    ).resolves.toHaveProperty('access_token');
+    // The success cleared the account's MFA counters for that client.
+    const t = await challenge(h);
+    for (let i = 0; i < 3; i++)
+      await expect(
+        h.svc.verifyMfa(t, '000000', '198.51.100.7'),
+      ).rejects.toThrow('Invalid code');
+  });
+
+  it('parallel wrong codes on one challenge: only the allowed number are even checked', async () => {
+    const h = enrolled();
+    const t = await challenge(h);
+    h.vault.decrypt.mockClear();
+    const results = await Promise.allSettled(
+      Array.from({ length: 10 }, () => h.svc.verifyMfa(t, '000000')),
+    );
+    expect(results.every((r) => r.status === 'rejected')).toBe(true);
+    expect(h.vault.decrypt).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('AuthService: a recovery code is spent atomically', () => {
+  const rc = 'abcde-12345';
+  function withRecovery() {
+    const h = enrolled();
+    h.user.mfaRecoveryHashes = [
+      h.sha(`amqur-recovery:${rc.replace('-', '')}`),
+      'another-hash',
+    ];
+    return h;
+  }
+  const challengeFor = async (h: ReturnType<typeof enrolled>) =>
+    (
+      (await h.svc.login({
+        email: 'staff@example.invalid',
+        password: 'correct-password',
+      } as never)) as unknown as { mfa_token: string }
+    ).mfa_token;
+
+  it('two parallel sign-ins with the same recovery code: exactly one succeeds', async () => {
+    const h = withRecovery();
+    const [a, b] = [await challengeFor(h), await challengeFor(h)];
+    const results = await Promise.allSettled([
+      h.svc.verifyMfa(a, rc),
+      h.svc.verifyMfa(b, rc),
+    ]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(results.find((r) => r.status === 'rejected')).toMatchObject({
+      reason: { message: 'Invalid code' },
+    });
+    expect(h.user.mfaRecoveryHashes).toEqual(['another-hash']);
+    expect(
+      h.audits.filter((x) => x.action === 'auth.mfa.recovery_code_used'),
+    ).toHaveLength(1);
+  });
+
+  it('the spend is one database statement, never a write-back of a list read earlier', async () => {
+    const h = withRecovery();
+    await h.svc.verifyMfa(await challengeFor(h), rc);
+    expect(h.prisma.$executeRaw).toHaveBeenCalledTimes(1);
+    const [sql, ...params] = h.prisma.$executeRaw.mock.calls[0] as unknown as [
+      TemplateStringsArray,
+      ...string[],
+    ];
+    expect(sql.join('?')).toMatch(
+      /array_remove\("mfaRecoveryHashes", \?::text\)[\s\S]*= ANY\("mfaRecoveryHashes"\)/,
+    );
+    const hash = h.sha(`amqur-recovery:${rc.replace('-', '')}`);
+    expect(params).toEqual([hash, 'u1', hash]);
+    for (const call of h.prisma.user.update.mock.calls)
+      expect(call[0].data).not.toHaveProperty('mfaRecoveryHashes');
+  });
+
+  it('a code another request spent between read and write is refused', async () => {
+    const h = withRecovery();
+    h.prisma.$executeRaw.mockResolvedValueOnce(0);
+    await expect(h.svc.verifyMfa(await challengeFor(h), rc)).rejects.toThrow(
+      'Invalid code',
+    );
   });
 });
