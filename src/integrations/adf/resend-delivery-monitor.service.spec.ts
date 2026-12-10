@@ -26,12 +26,27 @@ function setup(
       json: () => Promise.resolve({ last_event: e.last_event }),
     });
   };
+  const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+  const stateSet = jest.fn().mockResolvedValue(undefined);
   const svc = new ResendDeliveryMonitorService(
-    { leadDelivery: { findMany } } as never,
+    { leadDelivery: { findMany, updateMany } } as never,
     { recordProviderOutcome } as never,
     { increment: jest.fn() } as never,
+    { set: stateSet } as never,
   );
-  return { svc, findMany, recordProviderOutcome, fetchImpl, urls };
+  const warn = jest
+    .spyOn((svc as unknown as { logger: { warn: () => void } }).logger, 'warn')
+    .mockImplementation(() => undefined);
+  return {
+    svc,
+    findMany,
+    updateMany,
+    stateSet,
+    warn,
+    recordProviderOutcome,
+    fetchImpl,
+    urls,
+  };
 }
 
 describe('Resend delivery monitor', () => {
@@ -111,5 +126,93 @@ describe('Resend delivery monitor', () => {
     await s.svc.poll(env(), s.fetchImpl);
     expect(s.urls).toHaveLength(1);
     expect(s.recordProviderOutcome).not.toHaveBeenCalled();
+  });
+
+  it('rotates on the last-checked time so old in-flight mail cannot starve newer rows', async () => {
+    const s = setup(
+      [
+        { id: 'd1', providerRawStatus: `resend_accepted email_id=${ID_A}` },
+        { id: 'd2', providerRawStatus: 'resend_accepted' },
+      ],
+      { [ID_A]: { status: 200, last_event: 'sent' } },
+    );
+    const now = new Date('2026-12-09T12:00:00Z');
+    await s.svc.poll(env(), s.fetchImpl, now);
+    expect(s.findMany.mock.calls[0][0].orderBy).toEqual([
+      { providerCheckedAt: { sort: 'asc', nulls: 'first' } },
+      { acceptedAt: 'asc' },
+    ]);
+    // Every row looked at goes to the back of the queue — still in flight, or unreadable.
+    expect(s.updateMany.mock.calls.map((c) => c[0])).toEqual([
+      {
+        where: { id: 'd1', status: 'ACCEPTED' },
+        data: { providerCheckedAt: now },
+      },
+      {
+        where: { id: 'd2', status: 'ACCEPTED' },
+        data: { providerCheckedAt: now },
+      },
+    ]);
+  });
+
+  it('a row the provider could not answer for is still rotated', async () => {
+    const s = setup(
+      [
+        { id: 'd1', providerRawStatus: `resend_accepted email_id=${ID_A}` },
+        { id: 'd2', providerRawStatus: `resend_accepted email_id=${ID_B}` },
+      ],
+      { [ID_A]: { status: 500 }, [ID_B]: { status: 200, last_event: 'sent' } },
+    );
+    await s.svc.poll(env(), s.fetchImpl);
+    expect(s.updateMany.mock.calls.map((c) => c[0].where.id)).toEqual([
+      'd1',
+      'd2',
+    ]);
+  });
+
+  it('warns once per hour, not every sweep, when the key cannot read status', async () => {
+    const s = setup(
+      [{ id: 'd1', providerRawStatus: `resend_accepted email_id=${ID_A}` }],
+      { [ID_A]: { status: 403 } },
+    );
+    const t0 = new Date('2026-12-09T12:00:00Z');
+    for (const min of [0, 5, 10, 55])
+      await s.svc.poll(
+        env(),
+        s.fetchImpl,
+        new Date(t0.getTime() + min * 60_000),
+      );
+    expect(s.warn).toHaveBeenCalledTimes(1);
+    await s.svc.poll(env(), s.fetchImpl, new Date(t0.getTime() + 61 * 60_000));
+    expect(s.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it('publishes an "unauthorized" monitor state for the watchdog, then "ok" once it can read', async () => {
+    const s = setup(
+      [{ id: 'd1', providerRawStatus: `resend_accepted email_id=${ID_A}` }],
+      { [ID_A]: { status: 401 } },
+    );
+    const t0 = new Date('2026-12-09T12:00:00Z');
+    await s.svc.poll(env(), s.fetchImpl, t0);
+    expect(s.stateSet).toHaveBeenCalledWith(
+      'resend.delivery_monitor',
+      { state: 'unauthorized', httpStatus: 401 },
+      t0,
+    );
+    const ok: FetchLike = () =>
+      Promise.resolve({
+        status: 200,
+        json: () => Promise.resolve({ last_event: 'sent' }),
+      });
+    const t1 = new Date(t0.getTime() + 5 * 60_000);
+    await s.svc.poll(env(), ok, t1);
+    expect(s.stateSet).toHaveBeenLastCalledWith(
+      'resend.delivery_monitor',
+      { state: 'ok', httpStatus: 200 },
+      t1,
+    );
+    // A healthy monitor does not rewrite its state every sweep.
+    await s.svc.poll(env(), ok, new Date(t1.getTime() + 5 * 60_000));
+    expect(s.stateSet).toHaveBeenCalledTimes(2);
   });
 });
