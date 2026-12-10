@@ -6,7 +6,10 @@ import {
 
 const NOW = new Date('2026-12-09T12:00:00Z');
 
-function setup(stuck: Array<{ id: string; tenantId: string }>, wonIds = stuck.map((s) => s.id)) {
+function setup(
+  stuck: Array<{ id: string; tenantId: string }>,
+  wonIds = stuck.map((s) => s.id),
+) {
   const adapter = { executeWrite: jest.fn(), verifyWrite: jest.fn() };
   const prisma = {
     crmWfAction: {
