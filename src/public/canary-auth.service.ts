@@ -42,9 +42,9 @@ export class CanaryAuthService {
     actor: CanaryActor | undefined,
     tenantId: string,
   ): boolean {
-    return (
-      !actor || actor.role === 'SUPER_ADMIN' || actor.tenantId === tenantId
-    );
+    // Fail closed: a call with no caller identity is never allowed.
+    if (!actor) return false;
+    return actor.role === 'SUPER_ADMIN' || actor.tenantId === tenantId;
   }
 
   private environment(): string {
@@ -86,7 +86,7 @@ export class CanaryAuthService {
     createdByUserId?: string;
     ttlSeconds?: number;
     /** The staff caller. Anyone but SUPER_ADMIN may only act on their own tenant. */
-    actor?: CanaryActor;
+    actor: CanaryActor;
   }) {
     if (!this.isMasterEnabled()) {
       throw new ForbiddenException('Employee canary is disabled');
@@ -333,7 +333,11 @@ export class CanaryAuthService {
     return { eligible: true };
   }
 
-  async revokeInvite(jti: string, actorUserId?: string, actor?: CanaryActor) {
+  async revokeInvite(
+    jti: string,
+    actorUserId: string | undefined,
+    actor: CanaryActor,
+  ) {
     const invite = await this.prisma.canaryInvite.findUnique({
       where: { jti },
     });

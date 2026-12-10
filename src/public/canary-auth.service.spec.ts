@@ -113,6 +113,7 @@ describe('CanaryAuthService secure employee gate', () => {
       tenantSlug: 'dial-auto-group',
       locationSlug: 'jeep-of-chicago',
       testerLabel: 'qa@amqur.internal',
+      actor: { role: 'ADMIN', tenantId: 'tenant-1' },
     });
     return svc.redeemInvite(issued.inviteToken, origin);
   }
@@ -141,6 +142,7 @@ describe('CanaryAuthService secure employee gate', () => {
     const issued = await svc.issueInvite({
       tenantSlug: 'dial-auto-group',
       locationSlug: 'jeep-of-chicago',
+      actor: { role: 'ADMIN', tenantId: 'tenant-1' },
     });
     await svc.redeemInvite(issued.inviteToken, JEEP_WWW);
     await expect(
@@ -286,8 +288,12 @@ describe('CanaryAuthService secure employee gate', () => {
     const issued = await svc.issueInvite({
       tenantSlug: 'dial-auto-group',
       locationSlug: 'jeep-of-chicago',
+      actor: { role: 'ADMIN', tenantId: 'tenant-1' },
     });
-    await svc.revokeInvite(issued.jti);
+    await svc.revokeInvite(issued.jti, undefined, {
+      role: 'ADMIN',
+      tenantId: 'tenant-1',
+    });
     await expect(
       svc.redeemInvite(issued.inviteToken, JEEP_WWW),
     ).rejects.toBeInstanceOf(ForbiddenException);
@@ -320,6 +326,7 @@ describe('CanaryAuthService secure employee gate', () => {
       svc.issueInvite({
         tenantSlug: 'dial-auto-group',
         locationSlug: 'jeep-of-chicago',
+        actor: { role: 'ADMIN', tenantId: 'tenant-1' },
       }),
     ).rejects.toBeInstanceOf(ForbiddenException);
   });
@@ -329,6 +336,7 @@ describe('CanaryAuthService secure employee gate', () => {
       svc.issueInvite({
         tenantSlug: 'nope',
         locationSlug: 'jeep-of-chicago',
+        actor: { role: 'ADMIN', tenantId: 'tenant-1' },
       }),
     ).rejects.toBeInstanceOf(UnauthorizedException);
   });
@@ -340,6 +348,16 @@ describe('CanaryAuthService secure employee gate', () => {
       tenantSlug: 'dial-auto-group',
       locationSlug: 'jeep-of-chicago',
     };
+
+    it('a call with no caller identity is refused', async () => {
+      await expect(
+        svc.issueInvite({ ...target, actor: undefined as never }),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+      const issued = await svc.issueInvite({ ...target, actor: own });
+      await expect(
+        svc.revokeInvite(issued.jti, 'user-x', undefined as never),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+    });
 
     it('an admin of another tenant cannot issue an invite, and learns nothing about the slug', async () => {
       const denied = await svc

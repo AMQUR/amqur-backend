@@ -226,7 +226,7 @@ describe('AuthService: a pre-MFA session is never upgraded to an OTP session', (
     );
     expect(h.audits.map((a) => a.action)).toContain('auth.mfa.enrolled');
     expect(
-      h.audits.find((a) => a.action === 'auth.mfa.enrolled').metadata,
+      h.audits.find((a) => a.action === 'auth.mfa.enrolled')?.metadata,
     ).toEqual({ revokedSessions: 2 });
   });
 
