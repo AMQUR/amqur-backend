@@ -1,5 +1,6 @@
 import {
   OpenConversationService,
+  PAYMENT_DISCLOSURE,
   storeContactsFrom,
 } from './open-conversation.service';
 import type { LlmGenerateParams } from '../../ai/llm.provider';
@@ -255,6 +256,42 @@ describe('OpenConversationService', () => {
         }),
       ).toEqual({ ok: false, reason: 'guard_rejected' });
 
+      // Nor does the calculator: constants and functions can mint any number.
+      const minted = make({ replies: [] });
+      minted.router.route.mockImplementation((async (p: LlmGenerateParams) => {
+        minted.calls.push(p);
+        await p.localTools
+          ?.find((x) => x.name === 'calculate')
+          ?.run({ expression: 'round(pi * 158.84, 0)' });
+        await p.localTools
+          ?.find((x) => x.name === 'calculate')
+          ?.run({
+            expression:
+              '100 * 12 / 12 * 12 - 100 * 12 / 12 * 12 / 12 * 12 + 100 + 100 + 100 + 100 + 100 - 1',
+          });
+        return {
+          ok: true as const,
+          attempts: 1,
+          result: {
+            text:
+              lang === 'es'
+                ? 'Serían unos $499 al mes.'
+                : 'That would be about $499 a month.',
+            provider: 'anthropic',
+            model: 'm',
+            latencyMs: 1,
+            toolsUsed: ['calculate'],
+          },
+        };
+      }) as never);
+      expect(
+        await minted.svc.answer({
+          ...base,
+          lang,
+          transcript: [{ role: 'USER', content: ask }],
+        }),
+      ).toEqual({ ok: false, reason: 'guard_rejected' });
+
       // The model ran loan_payment on the customer's numbers: its result is a source.
       const good = make({
         replies: [{ text: grounded, toolsUsed: ['loan_payment'] }],
@@ -263,7 +300,12 @@ describe('OpenConversationService', () => {
         good.calls.push(p);
         await p.localTools
           ?.find((x) => x.name === 'loan_payment')
-          ?.run({ price: 30000, annualRatePercent: 6.9, termMonths: 60 });
+          ?.run({
+            price: 30000,
+            annualRatePercent: 6.9,
+            termMonths: 60,
+            downPayment: 0,
+          });
         return {
           ok: true,
           attempts: 1,
@@ -284,6 +326,8 @@ describe('OpenConversationService', () => {
         ],
       });
       expect(ok).toMatchObject({ ok: true, repaired: false });
+      expect(ok.ok && ok.text.startsWith(grounded)).toBe(true);
+      expect(ok.ok && ok.text.endsWith(PAYMENT_DISCLOSURE[lang])).toBe(true);
     }
   });
 

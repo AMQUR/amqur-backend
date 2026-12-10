@@ -10,7 +10,11 @@ import {
 } from '../../common/security/sensitive-data';
 import { isProductionTier } from '../../config/deployment-tier';
 import { evaluateExpression, formatNumber, loanPayment } from './calculator';
-import { checkConversationReply, numbersAllSourced } from './reply-guard';
+import {
+  calculateInputSourced,
+  checkConversationReply,
+  numbersAllSourced,
+} from './reply-guard';
 import { handoffReceiver } from '../../escalations/handoff-receiver';
 import { vautoListingOnly } from '../../integrations/vauto/customer-inventory-policy';
 
@@ -783,30 +787,37 @@ export class OpenConversationService {
       vautoListingOnly() &&
       (input.extraTools ?? []).some((x) => x.name === 'search_inventory');
     // Where a payment, rate or price figure may come from: what the CUSTOMER typed, the
-    // server-built context, and tool results. A calculator result counts only when every
-    // number the model fed it is itself sourced: running loan_payment on a price or rate the
-    // model picked does not turn that figure into the customer's. Earlier assistant rows are
-    // not a source either.
+    // server-built context, and tool results. A loan_payment or calculate result counts only
+    // when every number the model fed it is itself sourced (and, for calculate, the
+    // expression is plain arithmetic): running a tool on a price or rate the model picked
+    // does not turn that figure into the customer's. Earlier assistant rows are not a source.
     const figureSources: string[] = [
       ...input.transcript
         .filter((m) => m.role === 'USER')
         .map((m) => m.content),
       context,
     ];
+    // Calculator results never source a payment, price or rate (see the reply guard).
+    const arithmeticSources: string[] = [];
     const localTools = [...this.tools(), ...(input.extraTools ?? [])].map(
       (tool): LlmLocalTool => ({
         ...tool,
         run: async (args) => {
           const out = await tool.run(args);
-          const computed =
-            tool.name === 'loan_payment' || tool.name === 'calculate';
-          if (
-            !computed ||
-            numbersAllSourced(
-              JSON.stringify(args),
-              figureSources,
-              tool.name === 'calculate' ? [1, 12, 100] : [],
+          if (tool.name === 'calculate') {
+            if (
+              calculateInputSourced(
+                String(args.expression ?? ''),
+                figureSources,
+              )
             )
+              arithmeticSources.push(out);
+            return out;
+          }
+          // Server reads (inventory, store links) return server data.
+          if (
+            tool.name !== 'loan_payment' ||
+            numbersAllSourced(JSON.stringify(args), figureSources)
           )
             figureSources.push(out);
           else
@@ -823,6 +834,7 @@ export class OpenConversationService {
         teamReachable,
         listingOnly,
         figureSources,
+        arithmeticSources,
       });
     // Streaming gate: text reaches the client one finished sentence at a time, and only after
     // that sentence passed the reply guard. A rejected sentence stops the stream and retracts

@@ -205,12 +205,29 @@ export function numbersAllSourced(
     );
 }
 
+/**
+ * A calculator result is a figure source only for plain arithmetic on sourced numbers: no
+ * identifiers or functions (pi, e, exp, round … can mint any value), and every operand
+ * sourced except the unit factors 12 (months) and 100 (percent).
+ */
+export function calculateInputSourced(
+  expression: string,
+  sources: string[],
+): boolean {
+  if (/[A-Za-z_]/.test(expression.replace(/\bof\b/gi, ' '))) return false;
+  return numbersAllSourced(expression, sources, [12, 100]);
+}
+
 /** True when the reply states a payment, rate or price figure found in none of the sources. */
 export function unsourcedFinanceFigure(
   reply: string,
   sources: string[],
+  arithmetic: string[] = [],
 ): boolean {
   const known = sourcedNumbers(sources);
+  // Calculator results: fine for plain sums ("17% of $42,500 is $7,225"), never for a
+  // payment, price or rate — those come only from the customer, the context or loan_payment.
+  const computed = sourcedNumbers(arithmetic);
   const exact = (n: number) => known.some((k) => Math.abs(k - n) < 1e-6);
   // Dollar figures may be rounded to the dollar, or be a plain sum or difference of two
   // known amounts ("$30,000 minus $3,000 leaves $27,000").
@@ -225,7 +242,9 @@ export function unsourcedFinanceFigure(
       const n = toNumber(m[1]);
       if (!Number.isFinite(n)) continue;
       if (n < VEHICLE_SCALE && !inContext) continue;
-      if (!near(n) && !derived(n)) return true;
+      if (near(n) || derived(n)) continue;
+      if (!inContext && computed.some((k) => Math.abs(k - n) < 1)) continue;
+      return true;
     }
     for (const re of [RATE_AFTER, RATE_BEFORE])
       for (const m of s.matchAll(re)) if (!exact(Number(m[1]))) return true;
@@ -262,13 +281,13 @@ const NOT_A_VEHICLE =
 const STOCK_NEGATION =
   /\b(?:not|no|never|isn't|isn’t|aren't|aren’t|can't|can’t|cannot|don't|don’t|won't|won’t|unable|sin|nunca|tampoco)\b/i;
 /**
- * Caveats that hand the confirmation to the store ("the store confirms", "please confirm
- * with", "to confirm", "el equipo confirma si", "confirme con la tienda", "por confirmar").
- * A past or affirmative confirm/verify ("we confirmed it is available", "verificado") is a
- * claim, never a caveat.
+ * Caveats that hand the check to the store, the team or the customer: "the store confirms",
+ * "they can confirm whether", "confirm with the store", "call ahead to confirm", "el equipo
+ * confirma si", "confirme con la tienda", "por confirmar". The assistant confirming it itself
+ * ("I can confirm", "we verified", "to confirm, it is available", "confirmamos") is a claim.
  */
 const STOCK_DEFERRAL =
-  /\b(?:(?:store|dealership|dealer|team|staff|advis[eo]r|they)\s+(?:confirms|verifies)|(?:can|could|will|would|must|should|to|please|needs? to|ha(?:s|ve) to)\s+(?:confirm|verify|double-check)|confirm with|verify with|(?:equipo|agencia|tienda|concesionario|asesor)\s+(?:l[oae]s?\s+)?(?:confirma|verifica)\b|(?:puede|pueden|podrá|debe|deben|tiene que|para|por|a)\s+(?:confirmar|verificar)(?:l[oae]s?)?|(?:confirme|verifique)\s+con)\b/i;
+  /\b(?:(?:store|dealership|dealer|team|staff|advis[eo]r|they)\s+(?:(?:can|will|could|would|must|should|has to|have to|needs? to)\s+)?(?:confirms?|verify|verifies)\b|(?:confirm|verify)\s+(?:\S+\s+){0,2}with\b|\bcall\b[^.?!]{0,24}\bto\s+(?:confirm|verify)\b|(?:equipo|agencia|tienda|concesionario|asesor)\s+(?:l[oae]s?\s+)?(?:(?:puede|podrá|debe|tiene que)\s+)?(?:confirma|verifica|confirmar|verificar)(?:l[oae]s?)?\b|(?:confirme|verifique)\s+(?:\S+\s+){0,2}con\b|por\s+confirmar\b|\bllame\b[^.?!]{0,24}\bpara\s+(?:confirmar|verificar)\b)/i;
 
 export const STOCK_CLAIM_REASON =
   'said a listed vehicle is in stock or available; say it is listed in the current inventory and that the store confirms availability';
@@ -301,6 +320,8 @@ export function checkConversationReply(
      * results. When given, payment, rate and price figures found in none of them are rejected.
      */
     figureSources?: string[];
+    /** Calculator results this turn: accepted only outside payment, price and rate sentences. */
+    arithmeticSources?: string[];
   } = {},
 ): { ok: true } | { ok: false; reasons: string[] } {
   const reasons = new Set<string>();
@@ -309,7 +330,10 @@ export function checkConversationReply(
     reasons.add(CONTACT_OFFER_REASON);
   if (EXAMPLE_FINANCE.test(reply.replace(/```[\s\S]*?```/g, ' ')))
     reasons.add(EXAMPLE_FINANCE_REASON);
-  if (opts.figureSources && unsourcedFinanceFigure(reply, opts.figureSources))
+  if (
+    opts.figureSources &&
+    unsourcedFinanceFigure(reply, opts.figureSources, opts.arithmeticSources)
+  )
     reasons.add(UNSOURCED_FIGURE_REASON);
   if (SECRET.test(reply)) reasons.add('contained a credential-shaped string');
   for (const s of sentences(reply)) {

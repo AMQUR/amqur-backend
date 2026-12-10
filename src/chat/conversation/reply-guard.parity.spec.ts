@@ -1,5 +1,6 @@
 import {
   checkConversationReply,
+  calculateInputSourced,
   claimsStock,
   numbersAllSourced,
 } from './reply-guard';
@@ -29,6 +30,15 @@ describe('stock claims under listed mode', () => {
     ['en', "I verified it's in stock."],
     ['en', 'Confirmed: 3 are available today.'],
     ['en', 'The store confirmed the Gladiator is available.'],
+    // First person, or an introductory "to confirm", is not a deferral to the store.
+    ['en', 'I can confirm it is available.'],
+    ['en', "We can verify it's in stock."],
+    ['en', 'To confirm, it is available today.'],
+    ['en', 'Please note we will confirm: it is in stock.'],
+    ['es', 'Puedo confirmar que está disponible.'],
+    ['es', 'Confirmamos que está en existencia.'],
+    ['es', 'Para confirmar: está disponible hoy.'],
+    ['es', 'Le confirmo que hay 3 disponibles.'],
     ['es', 'Verificado: disponible hoy.'],
     ['es', 'Confirmado: está disponible.'],
     ['es', 'Verificado en sistema: 2 en existencia.'],
@@ -67,6 +77,14 @@ describe('stock claims under listed mode', () => {
     ['en', 'The store can confirm whether it is available.'],
     ['en', 'Please confirm with the store that it is still available.'],
     ['en', 'Call ahead to confirm it is in stock.'],
+    ['en', 'They can confirm if it is still available.'],
+    [
+      'en',
+      'Please confirm availability with the store before visiting — it may not be available.',
+    ],
+    ['en', 'Confirm with the team that it is still on the lot.'],
+    ['es', 'La tienda confirma si sigue disponible.'],
+    ['es', 'Llame para confirmar que siga en existencia.'],
     ['es', 'Confirme con la tienda si sigue disponible.'],
     ['es', 'Disponibilidad por confirmar: aparece disponible en el listado.'],
     ['es', 'La agencia puede verificar si está en existencia.'],
@@ -200,7 +218,18 @@ describe('finance figures nobody supplied', () => {
     [
       'en',
       '17% of $42,500 is **$7,225**.',
-      { figureSources: ['what is 17% of 42500', '{"result":"7,225"}'] },
+      {
+        figureSources: ['what is 17% of 42500'],
+        arithmeticSources: ['{"result":"7,225"}'],
+      },
+    ],
+    [
+      'es',
+      'El 17% de $42,500 es $7,225.',
+      {
+        figureSources: ['cuánto es 17% de 42500'],
+        arithmeticSources: ['{"result":"7,225"}'],
+      },
     ],
     ['es', '¿Qué precio, tasa y plazo quiere que use?', asked],
     ['es', 'Un café cerca de la agencia cuesta unos $5.', asked],
@@ -216,10 +245,46 @@ describe('finance figures nobody supplied', () => {
     rejected('As before, about $593 a month.', asked);
   });
 
+  it.each([
+    ['en', 'That would be about $499 a month.'],
+    ['en', 'The price works out to $39,995.'],
+    ['en', 'So the interest rate is 3.9%.'],
+    ['es', 'Serían unos $499 al mes.'],
+    ['es', 'El precio sería de $39,995.'],
+    ['es', 'La tasa de interés sería de 3.9%.'],
+  ])(
+    '%s a calculator result never sources a payment, price or rate: %s',
+    (_l, r) =>
+      rejected(r, {
+        ...asked,
+        arithmeticSources: ['{"result":"499"}', '{"result":"39,995"}', '3.9'],
+      }),
+  );
+
   it('still rejects a monthly figure that differs from the tool result', () => {
     rejected('The payment is about $499 a month.', own);
     rejected('El pago sería de unos $499 al mes.', own);
   });
+});
+
+describe('calculateInputSourced', () => {
+  const said = ['what is 17% of 42500', 'price 30000 at 6.9 for 60 months'];
+  it.each(['17% of 42500', '30000 * 6.9 / 100 / 12', '(30000 - 0) / 60'])(
+    'accepts plain arithmetic on sourced operands: %s',
+    (e) => expect(calculateInputSourced(e, said)).toBe(true),
+  );
+  it.each([
+    '499 + 0',
+    '30000 / 60 - 1',
+    'round(pi * 158.84, 0)',
+    'floor(exp(6.2126))',
+    'e ^ 6.2126',
+    'min(499, 42500)',
+    '100 * 12 - 701',
+    '3.9 * 1',
+  ])('rejects an expression that can mint a new number: %s', (e) =>
+    expect(calculateInputSourced(e, said)).toBe(false),
+  );
 });
 
 describe('numbersAllSourced (tool arguments)', () => {
