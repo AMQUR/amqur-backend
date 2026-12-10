@@ -749,6 +749,7 @@ export class OpenConversationService {
     // The server-built context (verified store facts, published documents, journey) rides in
     // the system channel: the router redacts phone numbers and emails from MESSAGES before
     // egress, which is right for what customers type and wrong for the store's own directory.
+    const context = this.contextBlock(id, input);
     const system = `${OpenConversationService.systemPrompt(
       id,
       hasInventoryTool,
@@ -760,7 +761,7 @@ export class OpenConversationService {
         stores: input.directoryStores ?? [],
       },
       input.teamReachable ?? handoffReceiver() !== null,
-    )}\n\n${this.contextBlock(id, input)}`;
+    )}\n\n${context}`;
     const storeContacts = [
       ...new Set([
         ...id.contacts,
@@ -781,6 +782,29 @@ export class OpenConversationService {
     const listingOnly =
       vautoListingOnly() &&
       (input.extraTools ?? []).some((x) => x.name === 'search_inventory');
+    // Where a payment, rate or price figure may come from: what was said in this chat, the
+    // server-built context, and what the tools were given and returned this turn.
+    const figureSources: string[] = [
+      ...input.transcript.map((m) => m.content),
+      context,
+    ];
+    const localTools = [...this.tools(), ...(input.extraTools ?? [])].map(
+      (tool): LlmLocalTool => ({
+        ...tool,
+        run: async (args) => {
+          const out = await tool.run(args);
+          figureSources.push(JSON.stringify(args), out);
+          return out;
+        },
+      }),
+    );
+    const guard = (reply: string) =>
+      checkConversationReply(reply, {
+        confirmedInContext,
+        teamReachable,
+        listingOnly,
+        figureSources,
+      });
     // Streaming gate: text reaches the client one finished sentence at a time, and only after
     // that sentence passed the reply guard. A rejected sentence stops the stream and retracts
     // what was shown; the reply is then repaired (unstreamed) or handed to the tool lane.
@@ -801,13 +825,7 @@ export class OpenConversationService {
       const chunk = held.slice(0, cut);
       if (!chunk) return;
       if (!final && (chunk.match(/```/g) ?? []).length % 2 === 1) return;
-      if (
-        !checkConversationReply(chunk, {
-          confirmedInContext,
-          teamReachable,
-          listingOnly,
-        }).ok
-      ) {
+      if (!guard(chunk).ok) {
         blocked = true;
         held = '';
         this.metrics.increment('chat.open_conversation.stream_blocked');
@@ -851,7 +869,7 @@ export class OpenConversationService {
         timeoutMs: 90_000,
         promptVersion: OPEN_CONVERSATION_PROMPT_VERSION,
         tenantId: input.tenantId,
-        localTools: [...this.tools(), ...(input.extraTools ?? [])],
+        localTools,
         // Assistant rows were already redacted above (store allow-list); the router still
         // redacts every customer row.
         redactRoles: 'user',
@@ -894,11 +912,7 @@ export class OpenConversationService {
     let text = first.result.text.trim();
     let repaired = false;
     const toolsUsed = [...(first.result.toolsUsed ?? [])];
-    const verdict = checkConversationReply(text, {
-      confirmedInContext,
-      teamReachable,
-      listingOnly,
-    });
+    const verdict = guard(text);
     if (!verdict.ok) {
       // The streamed text is replaced by the final envelope, so a corrected reply wins.
       this.metrics.increment('chat.open_conversation.guard_rejected');
@@ -916,14 +930,7 @@ export class OpenConversationService {
         false,
       ).catch(() => null);
       const fixed = second?.ok ? second.result.text.trim() : '';
-      if (
-        fixed &&
-        checkConversationReply(fixed, {
-          confirmedInContext,
-          teamReachable,
-          listingOnly,
-        }).ok
-      ) {
+      if (fixed && guard(fixed).ok) {
         text = fixed;
         repaired = true;
         toolsUsed.push(...(second?.ok ? (second.result.toolsUsed ?? []) : []));
