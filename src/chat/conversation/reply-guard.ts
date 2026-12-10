@@ -281,13 +281,36 @@ const NOT_A_VEHICLE =
 const STOCK_NEGATION =
   /\b(?:not|no|never|isn't|isn’t|aren't|aren’t|can't|can’t|cannot|don't|don’t|won't|won’t|unable|sin|nunca|tampoco)\b/i;
 /**
- * Caveats that hand the check to the store, the team or the customer: "the store confirms",
- * "they can confirm whether", "confirm with the store", "call ahead to confirm", "el equipo
- * confirma si", "confirme con la tienda", "por confirmar". The assistant confirming it itself
- * ("I can confirm", "we verified", "to confirm, it is available", "confirmamos") is a claim.
+ * Caveats that hand an open question to the store or to the customer, never a statement that
+ * someone has confirmed it:
+ *  - the store/team/they confirm WHETHER / IF / WHICH ("the store confirms whether", "they can
+ *    confirm if"), or — only with a modal — THAT ("they will need to confirm that it's still");
+ *  - the customer is told to check ("please confirm with the store", "call ahead to confirm",
+ *    "you can call … to confirm", "confirme con la tienda", "llame para confirmar");
+ *  - "por confirmar".
+ * "The store confirms it is available", "I can confirm", "we will confirm with the store" and
+ * an introductory "To confirm," are claims.
  */
-const STOCK_DEFERRAL =
-  /\b(?:(?:store|dealership|dealer|team|staff|advis[eo]r|they)\s+(?:(?:can|will|could|would|must|should|has to|have to|needs? to)\s+)?(?:confirms?|verify|verifies)\b|(?:confirm|verify)\s+(?:\S+\s+){0,2}with\b|\bcall\b[^.?!]{0,24}\bto\s+(?:confirm|verify)\b|(?:equipo|agencia|tienda|concesionario|asesor)\s+(?:l[oae]s?\s+)?(?:(?:puede|podrá|debe|tiene que)\s+)?(?:confirma|verifica|confirmar|verificar)(?:l[oae]s?)?\b|(?:confirme|verifique)\s+(?:\S+\s+){0,2}con\b|por\s+confirmar\b|\bllame\b[^.?!]{0,24}\bpara\s+(?:confirmar|verificar)\b)/i;
+const EN_MODAL =
+  '(?:can|will|could|would|must|should|may|has to|have to|needs? to|will need to|will have to)';
+const ES_MODAL =
+  '(?:puede|pueden|podrá|podrán|debe|deben|tiene que|tienen que|necesita|va a|van a)';
+const STOCK_DEFERRAL = new RegExp(
+  [
+    `\\b(?:store|dealership|dealer|team|staff|advis[eo]r|they)\\s+(?:${EN_MODAL}\\s+)?(?:confirms?|verify|verifies)\\s+(?:whether|if|which)\\b`,
+    `\\b(?:store|dealership|dealer|team|staff|advis[eo]r|they)\\s+${EN_MODAL}\\s+(?:confirm|verify)\\s+that\\b`,
+    `(?<!\\b(?:I|we|I'll|I’ll|we'll|we’ll)\\s+(?:${EN_MODAL}\\s+)?)\\b(?:confirm|verify)\\s+(?:\\S+\\s+){0,2}with\\b`,
+    `(?:^\\s*|\\b(?:please|you can|you could|you may|you should|feel free to|best to)\\s+)call\\b[^.?!]{0,24}\\bto\\s+(?:confirm|verify)\\b`,
+    `\\b(?:equipo|agencia|tienda|concesionario|asesor)\\s+(?:l[oae]s?\\s+)?(?:${ES_MODAL}\\s+)?(?:confirma|verifica|confirmará|verificará|confirmar|verificar)(?:l[oae]s?)?\\s+(?:si|cuál(?:es)?)(?![\\p{L}])`,
+    `\\b(?:equipo|agencia|tienda|concesionario|asesor)\\s+(?:l[oae]s?\\s+)?${ES_MODAL}\\s+(?:confirmar|verificar)(?:l[oae]s?)?\\s+que\\b`,
+    `\\b(?:confirme|verifique)\\s+(?:\\S+\\s+){0,2}con\\b`,
+    `\\bpor\\s+confirmar\\b`,
+    `(?:^\\s*|\\b(?:por favor|puede|podría|le recomiendo|conviene)\\s+)llam(?:e|ar)\\b[^.?!]{0,24}\\bpara\\s+(?:confirmar|verificar)\\b`,
+  ].join('|'),
+  'iu',
+);
+/** A caveat or a negation only covers the clause it is in. */
+const STOCK_CLAUSE_BREAK = /[:;,]|\s[—–-]\s|—|\b(?:and|but|y|pero)\b/i;
 
 export const STOCK_CLAIM_REASON =
   'said a listed vehicle is in stock or available; say it is listed in the current inventory and that the store confirms availability';
@@ -295,16 +318,18 @@ export const STOCK_CLAIM_REASON =
 export function claimsStock(text: string): boolean {
   for (const s of sentences(text)) {
     const bare = s.replace(/["“][^"”]{0,200}["”]/g, ' ');
-    const m = STOCK_CLAIM.exec(bare) ?? BARE_AVAILABLE.exec(bare);
-    if (!m) continue;
-    // "in stock" / "on the lot" are only ever said of vehicles; "available" is not.
-    if (
-      /available|disponible/i.test(m[0]) &&
-      NOT_A_VEHICLE.test(bare.slice(0, m.index))
-    )
-      continue;
-    const upTo = bare.slice(0, m.index + m[0].length);
-    if (!STOCK_NEGATION.test(upTo) && !STOCK_DEFERRAL.test(upTo)) return true;
+    for (const clause of bare.split(STOCK_CLAUSE_BREAK)) {
+      const m = STOCK_CLAIM.exec(clause) ?? BARE_AVAILABLE.exec(clause);
+      if (!m) continue;
+      // "in stock" / "on the lot" are only ever said of vehicles; "available" is not.
+      if (
+        /available|disponible/i.test(m[0]) &&
+        NOT_A_VEHICLE.test(clause.slice(0, m.index))
+      )
+        continue;
+      const upTo = clause.slice(0, m.index + m[0].length);
+      if (!STOCK_NEGATION.test(upTo) && !STOCK_DEFERRAL.test(upTo)) return true;
+    }
   }
   return false;
 }

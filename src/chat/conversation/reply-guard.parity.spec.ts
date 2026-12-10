@@ -43,6 +43,24 @@ describe('stock claims under listed mode', () => {
     ['es', 'Confirmado: está disponible.'],
     ['es', 'Verificado en sistema: 2 en existencia.'],
     ['es', 'La agencia confirmó que hay 3 disponibles.'],
+    // A third party stated as already confirming is a claim; so is a caveat about
+    // something else, or one that sits in a different clause from the claim.
+    ['en', 'The store confirms it is available.'],
+    ['en', 'The store will confirm it is available.'],
+    ['en', "It's available: they will confirm the price."],
+    ['en', 'It is in stock and you can call to confirm hours.'],
+    ['en', 'It is in stock, please call to confirm the hours.'],
+    ['en', 'It is available; the store can confirm whether the price changed.'],
+    ['en', 'It is available but please confirm with the store.'],
+    ['en', 'We will confirm with the store that it is available.'],
+    ['en', 'They call to confirm it is in stock.'],
+    ['es', 'La tienda confirma que está disponible.'],
+    ['es', 'La agencia confirmará que está en existencia.'],
+    ['es', 'Está disponible: la tienda puede confirmar el precio.'],
+    ['es', 'Está en existencia y puede llamar para confirmar el horario.'],
+    ['es', 'Está disponible; el equipo confirma si cambió el precio.'],
+    ['es', 'Está disponible pero confirme con la tienda.'],
+    ['es', 'Disponibilidad por confirmar: aparece disponible en el listado.'],
   ])('%s rejects: %s', (_lang, reply) => {
     expect(claimsStock(reply)).toBe(true);
     rejected(reply, { listingOnly: true });
@@ -86,8 +104,34 @@ describe('stock claims under listed mode', () => {
     ['es', 'La tienda confirma si sigue disponible.'],
     ['es', 'Llame para confirmar que siga en existencia.'],
     ['es', 'Confirme con la tienda si sigue disponible.'],
-    ['es', 'Disponibilidad por confirmar: aparece disponible en el listado.'],
     ['es', 'La agencia puede verificar si está en existencia.'],
+    ['en', 'They will need to confirm that it is still available.'],
+    ['en', 'You can call the store to confirm it is still in stock.'],
+    [
+      'en',
+      'It is listed in current inventory and the store can confirm if it is still available.',
+    ],
+    ['es', 'El equipo podrá confirmar que sigue disponible.'],
+    ['es', 'Puede llamar a la tienda para confirmar que siga en existencia.'],
+    [
+      'es',
+      'Aparece en el inventario actual y la tienda puede confirmar si sigue disponible.',
+    ],
+    // Server-written count and lead copy stays acceptable in listed mode.
+    ['en', '28 used Wranglers listed.'],
+    ['en', 'I found 28 Wranglers — 20 new, 8 used; here are 6 of them.'],
+    ['en', 'Listed now: 5 Gladiator — 2 new, 3 used.'],
+    ['es', '28 Wrangler usados en el inventario actual.'],
+    ['es', 'Encontré 28 Wrangler — 20 nuevos, 8 usados; aquí van 6.'],
+    ['es', 'En el inventario actual: 5 Gladiator — 2 nuevos, 3 usados.'],
+    [
+      'en',
+      "Thanks, Sam. Your request is on its way to Store A's team, and they'll follow up by phone.",
+    ],
+    [
+      'es',
+      'Gracias, Sam. Su solicitud va en camino al equipo de Store A, y le darán seguimiento por teléfono.',
+    ],
     ['es', 'No puedo decirle que esté en existencia; la agencia lo verifica.'],
     ['es', 'Esa versión no está disponible en esta agencia.'],
     ['es', 'Estoy disponible para ayudarle con otra pregunta.'],
