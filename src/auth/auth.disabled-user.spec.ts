@@ -2,6 +2,13 @@ import { UnauthorizedException } from '@nestjs/common';
 import * as bcrypt from 'bcryptjs';
 import { AuthService } from './auth.service';
 
+/** Attempt counters are exercised in auth.service.spec.ts; here they never lock. */
+const NO_LOCKOUT = {
+  getCounter: async () => 0,
+  incrBy: async () => 1,
+  setJson: async () => undefined,
+};
+
 describe('AuthService disabled-user enforcement', () => {
   const passwordHash = bcrypt.hashSync('correct-password', 4);
 
@@ -40,6 +47,7 @@ describe('AuthService disabled-user enforcement', () => {
       jwt as never,
       config as never,
       {} as never,
+      NO_LOCKOUT as never,
     );
   }
 

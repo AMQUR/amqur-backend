@@ -1,5 +1,6 @@
-import { Body, Controller, Param, Post, UseGuards } from '@nestjs/common';
-import { IsString, Length } from 'class-validator';
+import { Body, Controller, Param, Post, Req, UseGuards } from '@nestjs/common';
+import type { Request } from 'express';
+import { IsOptional, IsString, Length } from 'class-validator';
 import { Throttle } from '@nestjs/throttler';
 import { AuthService } from './auth.service';
 import { LoginDto } from './dto/login.dto';
@@ -11,6 +12,7 @@ import { Roles } from '../common/decorators/roles.decorator';
 import { RolesGuard } from './guards/roles.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import type { AuthUser } from '../common/decorators/current-user.decorator';
+import { clientIp } from '../common/guards/throttle-tracker';
 
 class MfaVerifyDto {
   @IsString() @Length(10, 2000) mfa_token!: string;
@@ -18,6 +20,10 @@ class MfaVerifyDto {
 }
 class MfaCodeDto {
   @IsString() @Length(6, 16) code!: string;
+}
+/** `code` = the CURRENT authenticator or recovery code; required only when already enrolled. */
+class MfaSetupDto {
+  @IsOptional() @IsString() @Length(6, 16) code?: string;
 }
 
 @Controller('auth')
@@ -37,8 +43,8 @@ export class AuthController {
   @Public()
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @Post('login')
-  login(@Body() dto: LoginDto) {
-    return this.authService.login(dto);
+  login(@Body() dto: LoginDto, @Req() req: Request) {
+    return this.authService.login(dto, clientIp(req));
   }
 
   @Public()
@@ -63,9 +69,10 @@ export class AuthController {
 
   @UseGuards(RolesGuard)
   @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER', 'STAFF')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('mfa/setup')
-  setupMfa(@CurrentUser() user: AuthUser) {
-    return this.authService.setupMfa(user.sub);
+  setupMfa(@CurrentUser() user: AuthUser, @Body() dto: MfaSetupDto) {
+    return this.authService.setupMfa(user.sub, dto?.code);
   }
 
   @UseGuards(RolesGuard)

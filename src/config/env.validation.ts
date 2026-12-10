@@ -1,5 +1,50 @@
 import * as Joi from 'joi';
+import { Logger } from '@nestjs/common';
 import { DEPLOYMENT_TIERS, deploymentTierProblem } from './deployment-tier';
+
+const MAX_ACCESS_TOKEN_SECONDS = 60 * 60;
+const UNIT_SECONDS: Record<string, number> = {
+  ms: 0.001,
+  s: 1,
+  m: 60,
+  h: 3600,
+  d: 86400,
+  w: 604800,
+  y: 31557600,
+};
+
+/**
+ * Seconds a JWT_EXPIRES_IN value means to jsonwebtoken (`15m`, `1h`, `2 hours`; a bare numeric
+ * string is milliseconds). Null when it cannot be read.
+ */
+export function accessTokenLifetimeSeconds(raw: string): number | null {
+  const m = /^(\d+(?:\.\d+)?)\s*([a-z]*)$/i.exec(raw.trim());
+  if (!m) return null;
+  const word = m[2].toLowerCase();
+  const unit =
+    word === ''
+      ? 'ms'
+      : /^(ms|msecs?|milliseconds?)$/.test(word)
+        ? 'ms'
+        : word[0];
+  const factor = UNIT_SECONDS[unit];
+  return factor === undefined ? null : Number(m[1]) * factor;
+}
+
+/**
+ * Staff access tokens cannot be revoked; their lifetime is the exposure window of a stolen one.
+ * A WARNING only, never a boot failure: the value already deployed cannot be checked from here.
+ */
+export function jwtExpiryWarning(env: {
+  NODE_ENV?: string;
+  JWT_EXPIRES_IN?: string;
+}): string | null {
+  if (env.NODE_ENV !== 'production' || env.JWT_EXPIRES_IN === undefined)
+    return null;
+  const seconds = accessTokenLifetimeSeconds(env.JWT_EXPIRES_IN);
+  if (seconds !== null && seconds <= MAX_ACCESS_TOKEN_SECONDS) return null;
+  return 'JWT_EXPIRES_IN is longer than 1h (or unreadable): access tokens cannot be revoked, keep them at 1h or less (15m recommended)';
+}
 
 export const envValidationSchema = Joi.object({
   NODE_ENV: Joi.string()
@@ -391,5 +436,14 @@ export const envValidationSchema = Joi.object({
           ? value.DEPLOYMENT_TIER
           : undefined,
     });
-    return problem ? helpers.message({ custom: problem }) : value;
+    if (problem) return helpers.message({ custom: problem });
+    const warning = jwtExpiryWarning({
+      NODE_ENV: typeof value.NODE_ENV === 'string' ? value.NODE_ENV : undefined,
+      JWT_EXPIRES_IN:
+        typeof value.JWT_EXPIRES_IN === 'string'
+          ? value.JWT_EXPIRES_IN
+          : undefined,
+    });
+    if (warning) new Logger('EnvValidation').warn(warning);
+    return value;
   });
