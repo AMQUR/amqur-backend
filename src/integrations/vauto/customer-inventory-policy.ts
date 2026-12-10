@@ -131,7 +131,7 @@ function exportTime(
       timeZoneName: 'short',
     })
       .format(at)
-      .replace(/[  ]/g, ' ');
+      .replace(/[\u202f\u00a0]/g, ' ');
   } catch {
     return null;
   }
