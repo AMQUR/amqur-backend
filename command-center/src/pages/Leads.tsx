@@ -1,7 +1,8 @@
 import { useCallback, useMemo, useState } from 'react';
 import { api } from '../api';
 import { ago, fmtDate, useAsync } from '../hooks';
-import { Badge, Card, Empty, ErrorNote, statusTone } from '../ui';
+import { Badge, Card, Empty, ErrorNote } from '../ui';
+import { statusLabel, statusTone as deliveryTone, type LeadDeliveryStatusMap } from '../deliveries/leadDeliveries';
 
 const ACTIVE_STATUSES = ['OPEN', 'CONTACTED', 'QUALIFIED'] as const;
 type ActiveStatus = (typeof ACTIVE_STATUSES)[number];
@@ -60,6 +61,13 @@ export function Leads({ locationId }: { locationId: string }) {
     [staffQs],
   );
 
+  // Where each lead is on its way to the store's CRM (latest delivery per lead). Replaces the
+  // legacy crmSyncStatus flag, which said nothing about whether a lead was actually delivered.
+  const deliveries = useAsync(
+    () => api<LeadDeliveryStatusMap>(`/ops/leads/delivery-status${staffQs}`),
+    [staffQs],
+  );
+
   const staffById = useMemo(
     () => new Map((staff.data ?? []).map((u) => [u.id, u])),
     [staff.data],
@@ -110,7 +118,8 @@ export function Leads({ locationId }: { locationId: string }) {
       <h1>Leads</h1>
       <p className="muted">
         Open pipeline from <code>GET /leads</code>. Assign owners via{' '}
-        <code>PATCH /leads/:id/assign</code> (audited). CRM sync shows the real backend state only.
+        <code>PATCH /leads/:id/assign</code> (audited). Delivery shows how far each lead got toward the store’s CRM — accepted by the mail provider is
+        not delivered, and only “CRM matched” means the CRM has it.
       </p>
       <div className="row">
         <select
@@ -125,12 +134,20 @@ export function Leads({ locationId }: { locationId: string }) {
             </option>
           ))}
         </select>
-        <button className="btn btn--ghost" type="button" onClick={() => void reload()}>
+        <button
+          className="btn btn--ghost"
+          type="button"
+          onClick={() => {
+            void reload();
+            void deliveries.reload();
+          }}
+        >
           Refresh
         </button>
       </div>
       <ErrorNote error={error ?? assignError} />
       <ErrorNote error={staff.error} />
+      <ErrorNote error={deliveries.error} />
       <Card title={`${filtered.length} lead${filtered.length === 1 ? '' : 's'}`}>
         {!filtered.length ? (
           <Empty>No active leads for this filter.</Empty>
@@ -141,7 +158,7 @@ export function Leads({ locationId }: { locationId: string }) {
                 <th>Contact</th>
                 <th>Stage</th>
                 <th>Status</th>
-                <th>CRM sync</th>
+                <th>Delivery to CRM</th>
                 <th>Rooftop</th>
                 <th>Assignee</th>
                 <th>Updated</th>
@@ -170,14 +187,16 @@ export function Leads({ locationId }: { locationId: string }) {
                     <Badge>{l.status}</Badge>
                   </td>
                   <td>
-                    <Badge tone={statusTone(l.crmSyncStatus)}>{l.crmSyncStatus}</Badge>
-                    {l.crmSyncStatus === 'FAILED' && l.crmLastError && (
-                      <div className="muted small" title={l.crmLastError}>
-                        {l.crmLastError.length > 48
-                          ? `${l.crmLastError.slice(0, 48)}…`
-                          : l.crmLastError}
-                      </div>
-                    )}
+                    {(() => {
+                      const d = deliveries.data?.[l.id];
+                      if (!d) return <span className="muted small">{deliveries.loading ? '…' : deliveries.error ? 'Unknown' : 'No delivery'}</span>;
+                      return (
+                        <a href="#/lead-deliveries" title="Open lead deliveries">
+                          <Badge tone={deliveryTone(d.status)}>{statusLabel(d.status)}</Badge>
+                          {d.deliveryMode === 'sandbox' && <span className="muted small"> · test delivery</span>}
+                        </a>
+                      );
+                    })()}
                   </td>
                   <td>{l.location?.name ?? '—'}</td>
                   <td>

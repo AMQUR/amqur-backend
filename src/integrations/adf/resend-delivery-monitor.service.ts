@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MetricsService } from '../../observability/metrics.service';
+import { OpsStateStore } from '../../observability/ops-state.store';
 import { LeadDeliveryService } from './lead-delivery.service';
 import { LeadDeliveryEnv, readLeadDeliveryEnv } from './lead-delivery-gates';
 import {
@@ -14,6 +15,11 @@ import {
 const FAILED_EVENTS = new Set(['bounced', 'failed', 'suppressed', 'canceled']);
 const WATCH_WINDOW_MS = 72 * 60 * 60 * 1000;
 const BATCH = 25;
+const HOUR_MS = 60 * 60 * 1000;
+
+/** OpsState key the watchdog reads: { state: 'ok' | 'unauthorized', httpStatus }. */
+export const RESEND_MONITOR_STATE_KEY = 'resend.delivery_monitor';
+export type ResendMonitorState = 'ok' | 'unauthorized';
 
 /**
  * Delivery, bounce and failure monitoring for lead mail accepted by Resend. Every few minutes
@@ -24,12 +30,34 @@ const BATCH = 25;
 @Injectable()
 export class ResendDeliveryMonitorService {
   private readonly logger = new Logger(ResendDeliveryMonitorService.name);
+  /** Last state published and when — so a steady state is written/logged hourly, not per sweep. */
+  private published: { state: ResendMonitorState; at: number } | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly deliveries: LeadDeliveryService,
     private readonly metrics: MetricsService,
+    private readonly opsState: OpsStateStore,
   ) {}
+
+  /** Returns true when this call published (state changed, or the hourly refresh is due). */
+  private async publish(
+    state: ResendMonitorState,
+    httpStatus: number,
+    now: Date,
+  ): Promise<boolean> {
+    const last = this.published;
+    const due =
+      !last ||
+      last.state !== state ||
+      (state !== 'ok' && now.getTime() - last.at >= HOUR_MS);
+    if (!due) return false;
+    this.published = { state, at: now.getTime() };
+    await this.opsState
+      .set(RESEND_MONITOR_STATE_KEY, { state, httpStatus }, now)
+      .catch(() => undefined);
+    return true;
+  }
 
   @Cron(CronExpression.EVERY_5_MINUTES)
   async tick(): Promise<void> {
@@ -55,7 +83,12 @@ export class ResendDeliveryMonitorService {
         deliveryMode: 'live',
         acceptedAt: { gte: new Date(now.getTime() - WATCH_WINDOW_MS) },
       },
-      orderBy: { acceptedAt: 'asc' },
+      // Least recently checked first: mail that stays in flight goes to the back of the queue
+      // instead of holding the head of every batch for the whole watch window.
+      orderBy: [
+        { providerCheckedAt: { sort: 'asc', nulls: 'first' } },
+        { acceptedAt: 'asc' },
+      ],
       take: BATCH,
       select: {
         id: true,
@@ -64,9 +97,19 @@ export class ResendDeliveryMonitorService {
         providerRawStatus: true,
       },
     });
+    const rotate = (id: string) =>
+      this.prisma.leadDelivery
+        .updateMany({
+          where: { id, status: 'ACCEPTED' },
+          data: { providerCheckedAt: now },
+        })
+        .catch(() => undefined);
     for (const row of rows) {
       const emailId = resendEmailIdFromStatus(row.providerRawStatus);
-      if (!emailId) continue;
+      if (!emailId) {
+        await rotate(row.id);
+        continue;
+      }
       let res: Awaited<ReturnType<FetchLike>>;
       try {
         res = await fetchImpl(`${RESEND_API_ORIGIN}/emails/${emailId}`, {
@@ -76,21 +119,26 @@ export class ResendDeliveryMonitorService {
         });
       } catch {
         this.metrics.increment('adf.delivery.monitor_error');
+        await rotate(row.id);
         continue;
       }
       if (res.status === 401 || res.status === 403) {
         // A send-only key cannot read message status. Sending still works; monitoring does not.
+        // Said once an hour here; the ops watchdog raises it as its own condition.
         this.metrics.increment('adf.delivery.monitor_unauthorized');
-        this.logger.warn(
-          'resend delivery monitor: API key cannot read email status (needs full access)',
-        );
+        if (await this.publish('unauthorized', res.status, now))
+          this.logger.warn(
+            'resend delivery monitor: API key cannot read email status (needs full access); delivery monitoring is unavailable',
+          );
         return out;
       }
       if (res.status === 429) return out;
+      await rotate(row.id);
       if (res.status !== 200) {
         this.metrics.increment('adf.delivery.monitor_error');
         continue;
       }
+      await this.publish('ok', 200, now);
       out.checked++;
       const body = (await res.json().catch(() => null)) as {
         last_event?: unknown;

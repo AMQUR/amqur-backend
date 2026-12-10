@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { api } from '../api';
-import { useAsync } from '../hooks';
+import { api, session } from '../api';
+import { statusLabel, type LeadDeliveryStatus } from '../deliveries/leadDeliveries';
+import { ago, useAsync } from '../hooks';
 import { Badge, Card, ErrorNote, Stat } from '../ui';
 
 type Overview = {
@@ -16,7 +17,7 @@ type Overview = {
     creditLinksClicked: number;
     note: string;
   };
-  attention: { hotLeads: number; appointmentsAwaitingConfirmation: number; openHandoffs: number; partsOpen: number; financeOpen: number; tradesOpen?: number; sourceConflicts: number };
+  attention: { hotLeads: number; appointmentsAwaitingConfirmation: number; openHandoffs: number; partsOpen: number; financeOpen: number; tradesOpen?: number; sourceConflicts: number; sourceConflictsScope?: 'tenant' };
   lifecycle?: {
     note: string;
     stages: Array<{ key: string; label: string; count: number; href: string }>;
@@ -25,6 +26,7 @@ type Overview = {
   };
   technical: {
     outbox: Record<string, number>;
+    outboxScope?: 'tenant';
     inventory: {
       freshness: Record<string, number>;
       recentImports: Array<{ id: string; status: string; startedAt: string; records: number | null; rejected: number | null }>;
@@ -41,8 +43,9 @@ type Overview = {
     llm: Array<{ provider: string; configured: boolean; circuitOpen: boolean }>;
   };
   aiQuality: {
-    inventoryMisses: number;
-    knowledgeMisses: number;
+    /** null = this signal is not measured (unknown), which is not the same as zero. */
+    inventoryMisses: number | null;
+    knowledgeMisses: number | null;
     replyFeedback?: {
       total: number;
       good: number;
@@ -56,6 +59,115 @@ type Overview = {
     };
   };
 };
+
+/** A count the server could not measure is shown as unknown, never as 0. */
+const known = (v: number | null | undefined): number | string => (v === null || v === undefined ? '—' : v);
+
+type SystemStatus = {
+  asOf: string;
+  release: { version: string; commitSha: string; deploymentTier: string };
+  readiness: { status: 'ready' | 'degraded' | 'not_ready'; database: string; redis: string };
+  worker: { lastBeatAt: string | null; ageSeconds: number | null; stale: boolean };
+  feeds: Array<{ feedSourceKey: string; tenant: string; lastSuccessAt: string | null; stale: boolean }>;
+  leadDeliveries: { window: string; byStatus: Record<string, number>; oldestNonTerminal: { status: string; ageMinutes: number | null } | null };
+  deliveryMonitor: { state: 'ok' | 'unauthorized' | 'unknown'; keyConfigured: boolean };
+  escalations: { openUnnotified: number; oldestAgeMinutes: number | null };
+  outbox: { dead: number };
+  alerting: { webhookConfigured: boolean };
+  conditions: Array<{ code: string; severity: 'info' | 'warning' | 'critical'; tenant: string | null; subject: string | null; summary: string }>;
+};
+
+const deliveryLabel = (k: string): string => statusLabel(k as LeadDeliveryStatus);
+
+const minutes = (m: number | null) => (m === null ? '—' : m < 90 ? `${m}m` : m < 2880 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`);
+
+function SystemStatusCard({ status }: { status: SystemStatus }) {
+  const s = status;
+  return (
+    <Card title="System status">
+      <ul className="kv">
+        <li>
+          <span>Service</span>
+          <span>
+            <Badge tone={s.readiness.status === 'ready' ? 'ok' : s.readiness.status === 'degraded' ? 'warn' : 'bad'}>{s.readiness.status.replace('_', ' ')}</Badge>
+            <span className="muted small"> {s.release.version} · {s.release.commitSha.slice(0, 7)}</span>
+          </span>
+        </li>
+        <li>
+          <span>Background worker</span>
+          <Badge tone={s.worker.stale ? 'bad' : 'ok'}>
+            {s.worker.lastBeatAt ? `${s.worker.stale ? 'not reporting' : 'running'} · last seen ${ago(s.worker.lastBeatAt)}` : s.worker.stale ? 'not reporting' : 'no report yet'}
+          </Badge>
+        </li>
+        <li>
+          <span>Lead deliveries · {s.leadDeliveries.window}</span>
+          <a href="#/lead-deliveries">
+            {Object.keys(s.leadDeliveries.byStatus).length === 0 && <span className="muted small">none</span>}
+            {Object.entries(s.leadDeliveries.byStatus).map(([k, v]) => (
+              <Badge key={k} tone={k === 'CRM_MATCHED' ? 'ok' : k === 'DEAD' || k === 'CRM_REJECTED' ? 'bad' : k === 'FAILED' || k === 'BLOCKED' ? 'warn' : 'neutral'}>
+                {deliveryLabel(k)} {v}
+              </Badge>
+            ))}
+          </a>
+        </li>
+        {s.leadDeliveries.oldestNonTerminal && (
+          <li>
+            <span>Oldest unfinished delivery</span>
+            <span>
+              {deliveryLabel(s.leadDeliveries.oldestNonTerminal.status)} · {minutes(s.leadDeliveries.oldestNonTerminal.ageMinutes)}
+            </span>
+          </li>
+        )}
+        <li>
+          <span>Delivery confirmation</span>
+          <Badge tone={s.deliveryMonitor.state === 'ok' ? 'ok' : s.deliveryMonitor.state === 'unauthorized' ? 'bad' : 'neutral'}>
+            {s.deliveryMonitor.state === 'ok' ? 'working' : s.deliveryMonitor.state === 'unauthorized' ? 'unavailable — mail key cannot read status' : 'unknown'}
+          </Badge>
+        </li>
+        <li>
+          <span>Handoffs nobody was notified about</span>
+          <a href="#/inbox">
+            <Badge tone={s.escalations.openUnnotified ? 'bad' : 'ok'}>
+              {s.escalations.openUnnotified}
+              {s.escalations.openUnnotified ? ` · oldest ${minutes(s.escalations.oldestAgeMinutes)}` : ''}
+            </Badge>
+          </a>
+        </li>
+        <li>
+          <span>Failed background jobs</span>
+          <a href="#/ops">
+            <Badge tone={s.outbox.dead ? 'bad' : 'ok'}>{s.outbox.dead}</Badge>
+          </a>
+        </li>
+        {s.feeds.length > 0 && (
+          <li>
+            <span>Inventory feeds</span>
+            <span>
+              {s.feeds.map((f) => (
+                <Badge key={`${f.tenant}:${f.feedSourceKey}`} tone={f.stale ? 'bad' : f.lastSuccessAt ? 'ok' : 'neutral'}>
+                  {f.feedSourceKey} {f.lastSuccessAt ? ago(f.lastSuccessAt) : 'never'}
+                </Badge>
+              ))}
+            </span>
+          </li>
+        )}
+      </ul>
+      {s.conditions.length > 0 ? (
+        <ul className="bullets">
+          {s.conditions.map((c) => (
+            <li key={`${c.code}:${c.tenant ?? ''}:${c.subject ?? ''}`}>
+              <Badge tone={c.severity === 'critical' ? 'bad' : 'warn'}>{c.severity}</Badge> {c.summary}
+              <span className="muted small"> {[c.tenant, c.subject].filter(Boolean).join(' · ')}</span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="muted small">No open conditions.</p>
+      )}
+      {!s.alerting.webhookConfigured && <p className="muted small">Alert delivery is not set up: conditions appear here and in the logs only.</p>}
+    </Card>
+  );
+}
 
 type Brief = {
   headlines: string[];
@@ -189,10 +301,15 @@ export function Home({ locationId }: { locationId: string }) {
   const brief = useAsync(() => api<Brief>(`/ops/daily-brief${q}`), [q]);
   const missed = useAsync(() => api<Missed>(`/ops/missed-opportunities${q}`), [q]);
   const sat = useAsync(() => api<Satisfaction>(`/ops/satisfaction${q}`), [q]);
+  // Managers and admins only; the endpoint refuses other roles.
+  const canSeeSystem = ['SUPER_ADMIN', 'ADMIN', 'MANAGER'].includes(session.user?.role ?? '');
+  const system = useAsync(() => (canSeeSystem ? api<SystemStatus>(`/ops/system-status${q}`) : Promise.resolve(null)), [q, canSeeSystem]);
   return (
     <div className="page">
       <h1>Today</h1>
       <ErrorNote error={error ?? brief.error ?? missed.error ?? sat.error} />
+      {system.data && <SystemStatusCard status={system.data} />}
+      {canSeeSystem && system.error && <p className="muted small">System status unavailable: {system.error}</p>}
       <ExecutiveExplainCard locationId={locationId} />
       {brief.data && (
         <Card title="Manager daily brief">
@@ -298,7 +415,7 @@ export function Home({ locationId }: { locationId: string }) {
               <a href="#/parts"><Stat label="Parts requests" value={data.attention.partsOpen} /></a>
               <a href="#/finance"><Stat label="Finance requests" value={data.attention.financeOpen} /></a>
               <a href="#/queues"><Stat label="Trade-ins" value={data.attention.tradesOpen ?? 0} /></a>
-              <Stat label="Data conflicts" value={data.attention.sourceConflicts} />
+              <Stat label="Data conflicts" value={data.attention.sourceConflicts} hint={locationId && data.attention.sourceConflictsScope === 'tenant' ? 'all rooftops' : undefined} />
             </div>
           </Card>
           <div className="grid2">
@@ -323,7 +440,7 @@ export function Home({ locationId }: { locationId: string }) {
             <Card title="Technical health">
               <ul className="kv">
                 <li>
-                  <span>Delivery queue</span>
+                  <span>Delivery queue{locationId && data.technical.outboxScope === 'tenant' ? ' · all rooftops' : ''}</span>
                   <span>
                     {Object.entries(data.technical.outbox).map(([k, v]) => {
                       const badge = (
@@ -405,8 +522,8 @@ export function Home({ locationId }: { locationId: string }) {
             </Card>
             <Card title="AI quality signals · 7 days">
               <div className="stats">
-                <Stat label="Inventory misses" value={data.aiQuality.inventoryMisses} />
-                <Stat label="Knowledge misses" value={data.aiQuality.knowledgeMisses} />
+                <Stat label="Inventory misses" value={known(data.aiQuality.inventoryMisses)} hint="searches with no match" />
+                <Stat label="Knowledge misses" value={known(data.aiQuality.knowledgeMisses)} />
                 <Stat
                   label="Staff: good replies"
                   value={

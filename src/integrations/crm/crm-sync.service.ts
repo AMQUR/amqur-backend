@@ -31,6 +31,26 @@ export type CrmGate =
     };
 
 /**
+ * What `onLeadChanged` actually put in motion. `queued` means a durable job or delivery row
+ * exists for at least one route — it is NOT delivery and NOT a CRM record. Callers use it to
+ * decide whether a customer may be told the request is on its way.
+ */
+export type LeadRouteOutcome = {
+  queued: boolean;
+  routes: Array<'tekion' | 'webhook' | 'adf'>;
+};
+
+/** A delivery row in one of these states is still moving (or has arrived). */
+const DELIVERY_IN_MOTION: ReadonlySet<string> = new Set([
+  'QUEUED',
+  'SENT',
+  'ACCEPTED',
+  'DELIVERED',
+  'CRM_PARSED',
+  'CRM_MATCHED',
+]);
+
+/**
  * Provider-agnostic CRM writeback entry point. Business code calls onLeadChanged /
  * onAppointmentChanged; this service decides — via capability gates — whether a durable
  * outbox job is created. Disabled providers produce NO job and NO fake sync state.
@@ -108,7 +128,8 @@ export class CrmSyncService implements OnModuleInit {
     locationId: string | null | undefined,
     leadId: string,
     event: 'lead.created' | 'lead.updated',
-  ) {
+  ): Promise<LeadRouteOutcome> {
+    const routes: LeadRouteOutcome['routes'] = [];
     const gate = await this.tekionGate(tenantId, locationId);
     if (gate.open) {
       await this.prisma.lead.updateMany({
@@ -122,6 +143,7 @@ export class CrmSyncService implements OnModuleInit {
         payload: { leadId },
       });
       this.metrics.increment('crm.tekion.enqueued');
+      routes.push('tekion');
     } else {
       this.metrics.increment(`crm.tekion.gated.${gate.reason}`);
     }
@@ -154,13 +176,23 @@ export class CrmSyncService implements OnModuleInit {
             lead,
           },
         });
+        routes.push('webhook');
       }
     }
     // Per-rooftop ADF/XML delivery (docs/ADF_LEAD_DELIVERY.md). Off unless the rooftop's
     // `adfLeadDelivery` flag is on; idempotent per lead, so every lead change may call it.
     // A failure here must never break the customer's chat turn — the lead is already saved.
     try {
-      await this.leadDelivery.enqueueForLead(tenantId, leadId);
+      const r = await this.leadDelivery.enqueueForLead(tenantId, leadId);
+      if (r.status === 'enqueued') routes.push('adf');
+      else if (r.status === 'exists') {
+        // An earlier row that was blocked, rejected or has failed is not "on its way".
+        const d = await this.prisma.leadDelivery.findFirst({
+          where: { id: r.deliveryId, tenantId },
+          select: { status: true },
+        });
+        if (d && DELIVERY_IN_MOTION.has(d.status)) routes.push('adf');
+      }
     } catch {
       this.metrics.increment('adf.delivery.enqueue_error');
       this.logger.warn(`ADF lead delivery enqueue failed lead=${leadId}`);
@@ -174,5 +206,6 @@ export class CrmSyncService implements OnModuleInit {
       this.metrics.increment('adf.appointment_update.sync_error');
       this.logger.warn(`ADF appointment update sync failed lead=${leadId}`);
     }
+    return { queued: routes.length > 0, routes };
   }
 }

@@ -113,6 +113,7 @@ describe('CanaryAuthService secure employee gate', () => {
       tenantSlug: 'dial-auto-group',
       locationSlug: 'jeep-of-chicago',
       testerLabel: 'qa@amqur.internal',
+      actor: { role: 'ADMIN', tenantId: 'tenant-1' },
     });
     return svc.redeemInvite(issued.inviteToken, origin);
   }
@@ -141,6 +142,7 @@ describe('CanaryAuthService secure employee gate', () => {
     const issued = await svc.issueInvite({
       tenantSlug: 'dial-auto-group',
       locationSlug: 'jeep-of-chicago',
+      actor: { role: 'ADMIN', tenantId: 'tenant-1' },
     });
     await svc.redeemInvite(issued.inviteToken, JEEP_WWW);
     await expect(
@@ -286,8 +288,12 @@ describe('CanaryAuthService secure employee gate', () => {
     const issued = await svc.issueInvite({
       tenantSlug: 'dial-auto-group',
       locationSlug: 'jeep-of-chicago',
+      actor: { role: 'ADMIN', tenantId: 'tenant-1' },
     });
-    await svc.revokeInvite(issued.jti);
+    await svc.revokeInvite(issued.jti, undefined, {
+      role: 'ADMIN',
+      tenantId: 'tenant-1',
+    });
     await expect(
       svc.redeemInvite(issued.inviteToken, JEEP_WWW),
     ).rejects.toBeInstanceOf(ForbiddenException);
@@ -320,6 +326,7 @@ describe('CanaryAuthService secure employee gate', () => {
       svc.issueInvite({
         tenantSlug: 'dial-auto-group',
         locationSlug: 'jeep-of-chicago',
+        actor: { role: 'ADMIN', tenantId: 'tenant-1' },
       }),
     ).rejects.toBeInstanceOf(ForbiddenException);
   });
@@ -329,7 +336,77 @@ describe('CanaryAuthService secure employee gate', () => {
       svc.issueInvite({
         tenantSlug: 'nope',
         locationSlug: 'jeep-of-chicago',
+        actor: { role: 'ADMIN', tenantId: 'tenant-1' },
       }),
     ).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+  describe('tenant scoping of the staff control plane', () => {
+    const own = { role: 'ADMIN', tenantId: 'tenant-1' };
+    const other = { role: 'ADMIN', tenantId: 'tenant-2' };
+    const platform = { role: 'SUPER_ADMIN', tenantId: 'tenant-platform' };
+    const target = {
+      tenantSlug: 'dial-auto-group',
+      locationSlug: 'jeep-of-chicago',
+    };
+
+    it('a call with no caller identity is refused', async () => {
+      await expect(
+        svc.issueInvite({ ...target, actor: undefined as never }),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+      const issued = await svc.issueInvite({ ...target, actor: own });
+      await expect(
+        svc.revokeInvite(issued.jti, 'user-x', undefined as never),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+    });
+
+    it('an admin of another tenant cannot issue an invite, and learns nothing about the slug', async () => {
+      const denied = await svc
+        .issueInvite({ ...target, actor: other })
+        .catch((e) => e);
+      const unknown = await svc
+        .issueInvite({ ...target, tenantSlug: 'no-such-tenant', actor: other })
+        .catch((e) => e);
+      expect(denied).toBeInstanceOf(UnauthorizedException);
+      expect(denied.message).toBe(unknown.message);
+      expect(prisma.canaryInvite.create).not.toHaveBeenCalled();
+    });
+
+    it('an admin can issue for their own tenant; SUPER_ADMIN for any', async () => {
+      await expect(
+        svc.issueInvite({ ...target, actor: own }),
+      ).resolves.toHaveProperty('inviteToken');
+      await expect(
+        svc.issueInvite({ ...target, actor: platform }),
+      ).resolves.toHaveProperty('inviteToken');
+    });
+
+    it('an admin of another tenant cannot revoke an invite by jti', async () => {
+      const issued = await svc.issueInvite({ ...target, actor: own });
+      const denied = await svc
+        .revokeInvite(issued.jti, 'user-x', other)
+        .catch((e) => e);
+      const unknown = await svc
+        .revokeInvite('00000000-0000-0000-0000-000000000000', 'user-x', other)
+        .catch((e) => e);
+      expect(denied).toBeInstanceOf(UnauthorizedException);
+      expect(denied.message).toBe(unknown.message);
+      expect(invites[issued.jti].revokedAt).toBeUndefined();
+      // Still redeemable: the cross-tenant call changed nothing.
+      await expect(
+        svc.redeemInvite(issued.inviteToken, JEEP_WWW),
+      ).resolves.toHaveProperty('cookieValue');
+    });
+
+    it('the owning tenant admin and SUPER_ADMIN can revoke', async () => {
+      const a = await svc.issueInvite({ ...target, actor: own });
+      await expect(svc.revokeInvite(a.jti, 'user-a', own)).resolves.toEqual({
+        revoked: true,
+        jti: a.jti,
+      });
+      const b = await svc.issueInvite({ ...target, actor: own });
+      await expect(
+        svc.revokeInvite(b.jti, 'user-p', platform),
+      ).resolves.toEqual({ revoked: true, jti: b.jti });
+    });
   });
 });

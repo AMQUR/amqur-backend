@@ -43,6 +43,7 @@ export class CanaryAuthController {
       locationSlug: dto.locationSlug,
       testerLabel: dto.testerLabel,
       createdByUserId: user.sub,
+      actor: { role: user.role, tenantId: user.tenantId },
     });
   }
 
@@ -53,7 +54,10 @@ export class CanaryAuthController {
     @Body() dto: RevokeCanaryInviteDto,
     @CurrentUser() user: AuthUser,
   ) {
-    return this.canaryAuth.revokeInvite(dto.jti, user.sub);
+    return this.canaryAuth.revokeInvite(dto.jti, user.sub, {
+      role: user.role,
+      tenantId: user.tenantId,
+    });
   }
 
   @Public()

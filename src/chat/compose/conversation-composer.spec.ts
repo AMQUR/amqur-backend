@@ -49,6 +49,87 @@ describe('validateComposedReply', () => {
     });
     expect(r3.ok).toBe(false);
   });
+  it.each([
+    [
+      'en',
+      'I found 5 Gladiators — 2 new, 3 used. Tell me which one catches your eye.',
+      'There are several Gladiators to look at — which one catches your eye?',
+    ],
+    [
+      'en',
+      'I found 28 Wranglers — here are 6 of them.',
+      'Plenty of Wranglers here — these are a few of them.',
+    ],
+    [
+      'es',
+      'Encontré 5 Gladiator — 2 nuevos, 3 usados. Dígame cuál le llama la atención.',
+      'Hay varios Gladiator para ver. ¿Cuál le llama la atención?',
+    ],
+    [
+      'es',
+      'Encontré 28 Wrangler — aquí van 6.',
+      'Hay muchos Wrangler; aquí van algunos.',
+    ],
+  ])(
+    '%s rejects a rewrite that turns a count into a vague word',
+    (_l, d, reply) => {
+      const v = validateComposedReply({
+        draft: d,
+        facts: [],
+        customerText: [],
+        reply,
+      });
+      expect(v.ok).toBe(false);
+      expect(!v.ok && v.reasons.join()).toContain('dropped_count');
+    },
+  );
+  it.each([
+    [
+      'en',
+      'I found 5 Gladiators — 2 new, 3 used. Tell me which one catches your eye.',
+      'There are 5 Gladiators: 2 new and 3 used — which one catches your eye?',
+    ],
+    [
+      'es',
+      'Encontré 5 Gladiator — 2 nuevos, 3 usados. Dígame cuál le llama la atención.',
+      'Hay 5 Gladiator: 2 nuevos y 3 usados. ¿Cuál le llama la atención?',
+    ],
+    [
+      'en',
+      'Several trims are offered. I found 5 Gladiators.',
+      'Several trims exist, and there are 5 Gladiators.',
+    ],
+  ])('%s accepts a rewrite that keeps the counts', (_l, d, reply) => {
+    expect(
+      validateComposedReply({ draft: d, facts: [], customerText: [], reply }),
+    ).toEqual({ ok: true });
+  });
+  it.each([
+    ['Su visita está confirmada para el viernes.', 'confirmada'],
+    ['El vehículo quedó reservado para usted.', 'reservado'],
+    ['Su crédito fue aprobado.', 'aprobado'],
+  ])(
+    'rejects a Spanish commitment word the draft did not use: %s',
+    (reply, w) => {
+      const v = validateComposedReply({
+        draft: 'Pedí una visita para el viernes. Es una solicitud por ahora.',
+        facts: [],
+        customerText: [],
+        reply,
+      });
+      expect(!v.ok && v.reasons).toContain(`commitment_word:${w}`);
+    },
+  );
+  it('keeps a Spanish commitment word the draft itself used', () => {
+    expect(
+      validateComposedReply({
+        draft: 'Su cita está confirmada para el viernes a las 5 PM.',
+        facts: [],
+        customerText: [],
+        reply: 'Listo: su cita está confirmada para el viernes a las 5 PM.',
+      }),
+    ).toEqual({ ok: true });
+  });
   it('rejects a cut-off reply and an invented live score', () => {
     expect(
       validateComposedReply({ ...base, reply: 'With $5,000 down you would' })

@@ -1,4 +1,9 @@
-import { envValidationSchema } from './env.validation';
+import { Logger } from '@nestjs/common';
+import {
+  accessTokenLifetimeSeconds,
+  envValidationSchema,
+  jwtExpiryWarning,
+} from './env.validation';
 
 const base = { DATABASE_URL: 'postgresql://x', JWT_SECRET: 'x'.repeat(40) };
 
@@ -114,5 +119,62 @@ describe('env validation', () => {
         }),
       ).toBeUndefined();
     });
+  });
+});
+
+describe('access-token lifetime warning (JWT_EXPIRES_IN)', () => {
+  const prod = {
+    ...base,
+    NODE_ENV: 'production',
+    CORS_ORIGINS: 'https://dealer.example',
+    INTEGRATION_ENCRYPTION_KEY: 'k'.repeat(40),
+  };
+
+  it('parses the forms jsonwebtoken accepts', () => {
+    expect(accessTokenLifetimeSeconds('15m')).toBe(900);
+    expect(accessTokenLifetimeSeconds('1h')).toBe(3600);
+    expect(accessTokenLifetimeSeconds('7d')).toBe(604800);
+    expect(accessTokenLifetimeSeconds('90s')).toBe(90);
+    expect(accessTokenLifetimeSeconds('2 hours')).toBe(7200);
+    // A bare numeric STRING is milliseconds to jsonwebtoken.
+    expect(accessTokenLifetimeSeconds('3600')).toBe(3.6);
+    expect(accessTokenLifetimeSeconds('soon')).toBeNull();
+  });
+
+  it('warns in production above one hour, or when the value cannot be read', () => {
+    expect(
+      jwtExpiryWarning({ NODE_ENV: 'production', JWT_EXPIRES_IN: '7d' }),
+    ).toMatch(/JWT_EXPIRES_IN.*1h/);
+    expect(
+      jwtExpiryWarning({ NODE_ENV: 'production', JWT_EXPIRES_IN: 'soon' }),
+    ).toMatch(/JWT_EXPIRES_IN/);
+    for (const ok of ['15m', '1h', '3600s', undefined])
+      expect(
+        jwtExpiryWarning({ NODE_ENV: 'production', JWT_EXPIRES_IN: ok }),
+      ).toBeNull();
+    expect(
+      jwtExpiryWarning({ NODE_ENV: 'development', JWT_EXPIRES_IN: '7d' }),
+    ).toBeNull();
+  });
+
+  it('a long lifetime logs a warning at validation but never fails the boot', () => {
+    const warn = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => undefined);
+    try {
+      const r = envValidationSchema.validate({
+        ...prod,
+        JWT_EXPIRES_IN: '12h',
+      });
+      expect(r.error).toBeUndefined();
+      expect(r.value.JWT_EXPIRES_IN).toBe('12h');
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0][0])).toMatch(/JWT_EXPIRES_IN/);
+      warn.mockClear();
+      expect(envValidationSchema.validate(prod).error).toBeUndefined();
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

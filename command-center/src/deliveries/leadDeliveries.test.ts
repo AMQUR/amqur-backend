@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { LADDER, appointmentUpdateText, type AppointmentUpdate, assertAcceptedBody, deliveryModeLabel, actorLabel, blockedReasonText, capability, isConfirmedInCrm, listPath, needsAttention, reconcileBody, routeReadiness, statusSummary, statusTone, tally, type LeadDeliveryRoute, type LeadDeliveryStatus } from './leadDeliveries';
+import { LADDER, appointmentUpdateText, type AppointmentUpdate, assertAcceptedBody, deliveryModeLabel, actorLabel, blockedReasonText, capability, isConfirmedInCrm, listPath, needsAttention, reconcileBody, routeReadiness, statusLabel, statusSummary, statusTone, tally, type LeadDeliveryRoute, type LeadDeliveryStatus } from './leadDeliveries';
 
 const ALL: LeadDeliveryStatus[] = ['QUEUED', 'SENT', 'ACCEPTED', 'DELIVERED', 'CRM_PARSED', 'CRM_MATCHED', 'CRM_REJECTED', 'FAILED', 'DEAD', 'BLOCKED'];
 
@@ -155,5 +155,19 @@ describe('lead delivery ledger helpers', () => {
     expect(accepted.delivery).toMatch(/not confirmed in the CRM/);
     expect(accepted.delivery).toMatch(/Test delivery/);
     expect(appointmentUpdateText({ ...base, status: 'BLOCKED', reason: 'no_consent_basis' }).delivery).toMatch(/no_consent_basis/);
+  });
+
+  it('list labels keep every delivery state distinct and never say "Success"', () => {
+    const all: LeadDeliveryStatus[] = ['QUEUED', 'SENT', 'ACCEPTED', 'DELIVERED', 'CRM_PARSED', 'CRM_MATCHED', 'CRM_REJECTED', 'FAILED', 'DEAD', 'BLOCKED'];
+    const labels = all.map(statusLabel);
+    expect(new Set(labels).size).toBe(all.length);
+    expect(labels.join(' ')).not.toMatch(/success/i);
+    expect(statusLabel('QUEUED')).toBe('Queued');
+    expect(statusLabel('SENT')).toBe('Sent');
+    expect(statusLabel('ACCEPTED')).toBe('Accepted by mail provider');
+    expect(statusLabel('DELIVERED')).toBe('Delivered');
+    expect(statusLabel('CRM_MATCHED')).toBe('CRM matched');
+    expect(statusLabel('FAILED')).toBe('Failed');
+    expect(statusLabel('BLOCKED')).toBe('Blocked');
   });
 });

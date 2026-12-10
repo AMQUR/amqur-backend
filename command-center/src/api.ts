@@ -141,8 +141,22 @@ export async function verifyMfa(mfaToken: string, code: string) {
   store(await parse<Tokens>(res));
 }
 
-export async function setupMfa() {
-  return api<{ secret: string; otpauthUri: string }>('/auth/mfa/setup', { method: 'POST' });
+/** The server's answer when an already-enrolled user starts setup without proving possession. */
+export const MFA_CURRENT_CODE_REQUIRED = 'mfa_current_code_required';
+
+export const isMfaCurrentCodeRequired = (e: unknown): boolean =>
+  e instanceof ApiError && e.status === 403 && e.message.includes(MFA_CURRENT_CODE_REQUIRED);
+
+/**
+ * Start authenticator setup. First enrolment sends no body. Replacing an existing authenticator
+ * needs the current 6-digit code (or a recovery code) — pass it as `currentCode`.
+ */
+export async function setupMfa(currentCode?: string) {
+  const code = currentCode?.trim();
+  return api<{ secret: string; otpauthUri: string }>('/auth/mfa/setup', {
+    method: 'POST',
+    ...(code ? { body: JSON.stringify({ code }) } : {}),
+  });
 }
 
 export async function confirmMfa(code: string) {

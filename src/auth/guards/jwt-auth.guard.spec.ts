@@ -1,6 +1,7 @@
 import { UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { JwtAuthGuard } from './jwt-auth.guard';
+import { AuthController } from '../auth.controller';
 
 const JWT_SECRET = 'admin-secret-0123456789abcdef0123456789';
 const WIDGET_SECRET = 'widget-secret-0123456789abcdef012345678';
@@ -119,6 +120,110 @@ describe('JwtAuthGuard widget-secret selection', () => {
       if (prev === undefined) delete process.env.STAFF_MFA_REQUIRED_ROLES;
       else process.env.STAFF_MFA_REQUIRED_ROLES = prev;
     }
+  });
+
+  describe('MFA-enrolment gate is decided from the matched handler, never the URL text', () => {
+    function routed(
+      token: string,
+      handler: unknown,
+      controller: unknown,
+      url: string,
+    ) {
+      return {
+        getHandler: () => handler,
+        getClass: () => controller,
+        switchToHttp: () => ({
+          getRequest: () => ({
+            headers: { authorization: `Bearer ${token}` },
+            originalUrl: url,
+            url,
+          }),
+        }),
+      } as never;
+    }
+    const pwdOnly = () =>
+      jwt.sign({
+        sub: 'u',
+        role: 'ADMIN',
+        tenantId: 't1',
+        typ: 'access',
+        amr: ['pwd'],
+      });
+    let prev: string | undefined;
+    beforeEach(() => {
+      prev = process.env.STAFF_MFA_REQUIRED_ROLES;
+      process.env.STAFF_MFA_REQUIRED_ROLES = 'ADMIN';
+    });
+    afterEach(() => {
+      if (prev === undefined) delete process.env.STAFF_MFA_REQUIRED_ROLES;
+      else process.env.STAFF_MFA_REQUIRED_ROLES = prev;
+    });
+
+    class OtherController {
+      list() {}
+      setupMfa() {}
+    }
+
+    it('a query string or path fragment naming the enrolment route does not open other routes', async () => {
+      for (const url of [
+        '/api/users?x=/auth/mfa/setup',
+        '/api/users?next=/auth/mfa/confirm',
+        '/api/users?x=/auth/logout',
+        '/api/users/auth/logout-all',
+        '/api/users#/auth/mfa/setup',
+      ]) {
+        await expect(
+          guard().canActivate(
+            routed(
+              pwdOnly(),
+              OtherController.prototype.list,
+              OtherController,
+              url,
+            ),
+          ),
+        ).rejects.toThrow('mfa_enrollment_required');
+      }
+    });
+
+    it('a same-named handler on another controller is not an enrolment route', async () => {
+      await expect(
+        guard().canActivate(
+          routed(
+            pwdOnly(),
+            OtherController.prototype.setupMfa,
+            OtherController,
+            '/api/auth/mfa/setup',
+          ),
+        ),
+      ).rejects.toThrow('mfa_enrollment_required');
+    });
+
+    it('the real enrolment and sign-out handlers stay reachable before the OTP step', async () => {
+      const proto = AuthController.prototype;
+      for (const handler of [
+        proto.setupMfa,
+        proto.confirmMfa,
+        proto.logoutAll,
+        proto.logout,
+      ]) {
+        await expect(
+          guard().canActivate(
+            routed(pwdOnly(), handler, AuthController, '/API/Auth/MFA/Setup/'),
+          ),
+        ).resolves.toBe(true);
+      }
+    });
+
+    it('every other AuthController handler stays closed before the OTP step', async () => {
+      const proto = AuthController.prototype;
+      for (const handler of [proto.register, proto.resetMfa]) {
+        await expect(
+          guard().canActivate(
+            routed(pwdOnly(), handler, AuthController, '/api/auth/register'),
+          ),
+        ).rejects.toThrow('mfa_enrollment_required');
+      }
+    });
   });
 
   it('a forged typ=widget claim cannot make a bad signature pass', async () => {

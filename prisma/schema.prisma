@@ -2258,6 +2258,8 @@ model LeadDelivery {
   providerName      String?
   providerMessageId String?
   providerRawStatus String?
+  /// When the delivery monitor last asked the provider about this message (rotation, not evidence).
+  providerCheckedAt DateTime?
   crmRecordRef      String?
   payloadSha256     String?
   payloadBytes      Int?
@@ -2811,6 +2813,14 @@ model CrmWfHeartbeat {
   detail     Json?
   startedAt  DateTime @default(now())
   lastBeatAt DateTime @default(now())
+}
+
+/// Cross-process operations state written by the worker: liveness beat, delivery-monitor
+/// state and alert cooldowns. Keys and values carry ids/counts/timestamps only — never PII.
+model OpsState {
+  key   String   @id
+  value Json?
+  at    DateTime @default(now())
 }
 
 /// Manager review of an agent draft; the sanitized basis for evaluation and improvement.

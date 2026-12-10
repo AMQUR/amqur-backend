@@ -31,6 +31,22 @@ import {
 type Scope = { tenantId: string; locationId: string | null };
 
 /**
+ * How long an action may sit in EXECUTING before it is treated as abandoned by a crashed
+ * process. Far longer than one adapter call (the execution lock is held for 60 s at most).
+ */
+export const EXECUTING_LEASE_MS = 10 * 60_000;
+const MIN_EXECUTING_LEASE_MS = 2 * 60_000;
+
+export function executingLeaseMs(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const n = Number(env.CRM_WORKFORCE_EXECUTING_LEASE_MS);
+  return Number.isFinite(n) && n > 0
+    ? Math.max(MIN_EXECUTING_LEASE_MS, n)
+    : EXECUTING_LEASE_MS;
+}
+
+/**
  * External action pipeline. The rules that make "zero duplicate sends, zero unauthorized
  * writes" hold:
  *   - exactly one row per (tenant, idempotencyKey), and exactly one process can move it
@@ -98,6 +114,45 @@ export class CrmWfActionService {
         }),
       },
     });
+  }
+
+  /**
+   * Actions a crashed process left in EXECUTING: we do not know whether the CRM received
+   * them, so they become UNCERTAIN — exactly what an adapter error mid-call produces — and the
+   * existing reconcile() decides (read back first; never a blind resend). Nothing is sent,
+   * retried or verified here. APPROVED actions are untouched: nothing left the building.
+   */
+  async sweepStuckExecuting(now: Date = new Date()): Promise<number> {
+    const stale = {
+      status: 'EXECUTING' as const,
+      updatedAt: { lt: new Date(now.getTime() - executingLeaseMs()) },
+    };
+    const stuck = await this.prisma.crmWfAction.findMany({
+      where: stale,
+      orderBy: { updatedAt: 'asc' },
+      take: 100,
+    });
+    let moved = 0;
+    for (const a of stuck) {
+      // Conditional on still being stale: an executor that finishes meanwhile wins.
+      const r = await this.prisma.crmWfAction.updateMany({
+        where: { id: a.id, ...stale },
+        data: {
+          status: 'UNCERTAIN',
+          statusReason: 'executing_lease_expired_result_unknown',
+        },
+      });
+      if (r.count !== 1) continue;
+      moved++;
+      await this.audit(a, 'crmwf.action.uncertain', null, {
+        cause: 'executing_lease_expired',
+      }).catch(() => undefined);
+    }
+    if (moved)
+      this.logger.warn(
+        `swept ${moved} action(s) stuck in EXECUTING to UNCERTAIN for reconcile`,
+      );
+    return moved;
   }
 
   /** Manager approval (SUPERVISED). An edited body is re-checked by the same guard. */

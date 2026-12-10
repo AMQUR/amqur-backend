@@ -21,6 +21,9 @@ export type CanarySessionClaims = {
   tester?: string;
 };
 
+/** Staff caller of the invite control plane (from the verified access token). */
+export type CanaryActor = { role: string; tenantId: string };
+
 @Injectable()
 export class CanaryAuthService {
   constructor(
@@ -33,6 +36,15 @@ export class CanaryAuthService {
     const dedicated = this.config.get<string>('CANARY_EMPLOYEE_SECRET')?.trim();
     if (dedicated && dedicated.length >= 32) return dedicated;
     return this.config.getOrThrow<string>('JWT_SECRET');
+  }
+
+  private actorMayActOn(
+    actor: CanaryActor | undefined,
+    tenantId: string,
+  ): boolean {
+    // Fail closed: a call with no caller identity is never allowed.
+    if (!actor) return false;
+    return actor.role === 'SUPER_ADMIN' || actor.tenantId === tenantId;
   }
 
   private environment(): string {
@@ -73,6 +85,8 @@ export class CanaryAuthService {
     testerLabel?: string;
     createdByUserId?: string;
     ttlSeconds?: number;
+    /** The staff caller. Anyone but SUPER_ADMIN may only act on their own tenant. */
+    actor: CanaryActor;
   }) {
     if (!this.isMasterEnabled()) {
       throw new ForbiddenException('Employee canary is disabled');
@@ -81,7 +95,9 @@ export class CanaryAuthService {
     const tenant = await this.prisma.tenant.findUnique({
       where: { slug: input.tenantSlug },
     });
-    if (!tenant) throw new UnauthorizedException('Invalid tenant');
+    // Same answer for an unknown slug and for another tenant's slug.
+    if (!tenant || !this.actorMayActOn(input.actor, tenant.id))
+      throw new UnauthorizedException('Invalid tenant');
 
     const location = await this.prisma.location.findFirst({
       where: { slug: input.locationSlug, tenantId: tenant.id },
@@ -317,11 +333,17 @@ export class CanaryAuthService {
     return { eligible: true };
   }
 
-  async revokeInvite(jti: string, actorUserId?: string) {
+  async revokeInvite(
+    jti: string,
+    actorUserId: string | undefined,
+    actor: CanaryActor,
+  ) {
     const invite = await this.prisma.canaryInvite.findUnique({
       where: { jti },
     });
-    if (!invite) throw new UnauthorizedException('Invite not found');
+    // Scoped by tenant: another tenant's invite is indistinguishable from a missing one.
+    if (!invite || !this.actorMayActOn(actor, invite.tenantId))
+      throw new UnauthorizedException('Invite not found');
     await this.prisma.canaryInvite.update({
       where: { id: invite.id },
       data: { revokedAt: new Date() },
