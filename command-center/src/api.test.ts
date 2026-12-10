@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { ApiError, session, clearSession, tryRestore } from './api';
+import { ApiError, session, clearSession, tryRestore, setupMfa, isMfaCurrentCodeRequired } from './api';
 
 if (typeof globalThis.sessionStorage === 'undefined') {
   const store = new Map<string, string>();
@@ -60,5 +60,29 @@ describe('acting dealership', () => {
     expect(withActingTenant('/leads?x=1')).toBe('/leads?x=1');
     expect(withActingTenant('/ops/crm-workforce/status?tenantId=t9')).toBe('/ops/crm-workforce/status?tenantId=t9');
     setActingTenant(null);
+  });
+
+  it('first MFA enrolment sends no body; re-enrolment sends the current code', async () => {
+    const calls: RequestInit[] = [];
+    vi.stubGlobal('fetch', (_url: string, init: RequestInit) => {
+      calls.push(init);
+      return Promise.resolve(new Response(JSON.stringify({ secret: 'S', otpauthUri: 'otpauth://x' }), { status: 200 }));
+    });
+    await setupMfa();
+    expect(calls[0].body).toBeUndefined();
+    await setupMfa(' 123456 ');
+    expect(calls[1].body).toBe(JSON.stringify({ code: '123456' }));
+    vi.unstubAllGlobals();
+  });
+
+  it('recognises the "current code required" answer and nothing else', async () => {
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve(new Response(JSON.stringify({ message: 'mfa_current_code_required' }), { status: 403 })),
+    );
+    const err = await setupMfa().catch((e: unknown) => e);
+    expect(isMfaCurrentCodeRequired(err)).toBe(true);
+    expect(isMfaCurrentCodeRequired(new ApiError(403, 'Forbidden'))).toBe(false);
+    expect(isMfaCurrentCodeRequired(new ApiError(401, 'mfa_current_code_required'))).toBe(false);
+    vi.unstubAllGlobals();
   });
 });
