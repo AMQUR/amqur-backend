@@ -1,4 +1,4 @@
-import { AuthService } from './auth.service';
+import { AuthService, clientNetwork } from './auth.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
@@ -64,7 +64,10 @@ function harness(userOverrides: Row = {}) {
       ),
       findUniqueOrThrow: jest.fn(async () => ({ ...user })),
       findFirst: jest.fn(async ({ where }: Row) =>
-        where.email === user.email ? { ...user } : null,
+        where.email === user.email &&
+        (!where.tenant || where.tenant.slug === 'tenant-a')
+          ? { ...user }
+          : null,
       ),
       findMany: jest.fn(async ({ where }: Row) =>
         where.email === user.email ? [{ ...user }] : [],
@@ -159,9 +162,6 @@ function harness(userOverrides: Row = {}) {
     vault as never,
     cache as never,
   );
-  const sleep = jest
-    .spyOn(svc as never as { sleep: (ms: number) => Promise<void> }, 'sleep')
-    .mockResolvedValue(undefined);
   const sha = (raw: string) =>
     crypto.createHash('sha256').update(raw).digest('hex');
   const seedToken = (raw: string, createdAt: Date) =>
@@ -180,7 +180,6 @@ function harness(userOverrides: Row = {}) {
     jwt,
     prisma,
     vault,
-    sleep,
     user,
     tokens,
     audits,
@@ -363,216 +362,301 @@ describe('AuthService: replacing an enrolled authenticator needs the current fac
   });
 });
 
-describe('AuthService: per-account lockout', () => {
+describe('clientNetwork', () => {
+  it('keeps IPv4 as is and reduces IPv6 to its /64', () => {
+    expect(clientNetwork('203.0.113.9')).toBe('203.0.113.9');
+    expect(clientNetwork('::ffff:203.0.113.9')).toBe('203.0.113.9');
+    expect(clientNetwork('2001:db8:12:3400:aaaa:bbbb:cccc:dddd')).toBe(
+      '2001:db8:12:3400::/64',
+    );
+    expect(clientNetwork('2001:0DB8:0012:3400::1')).toBe(
+      '2001:db8:12:3400::/64',
+    );
+    expect(clientNetwork('2001:db8::1')).toBe('2001:db8:0:0::/64');
+    expect(clientNetwork('::1')).toBe('0:0:0:0::/64');
+    expect(clientNetwork('fe80::1%eth0')).toBe('fe80:0:0:0::/64');
+    expect(clientNetwork('')).toBe('unknown');
+    expect(clientNetwork('unknown')).toBe('unknown');
+  });
+});
+
+/** The module object the service calls through (an `import *` namespace cannot be spied on). */
+const bcryptModule = jest.requireActual<typeof import('bcryptjs')>('bcryptjs');
+
+describe('AuthService: sign-in attempt limits', () => {
   const login = (
     h: ReturnType<typeof harness>,
     password: string,
-    email?: string,
-    ip?: string,
+    opts: { email?: string; ip?: string; tenantSlug?: string } = {},
   ) =>
     h.svc.login(
       {
-        email: email ?? 'staff@example.invalid',
+        email: opts.email ?? 'staff@example.invalid',
         password,
+        ...(opts.tenantSlug && { tenantSlug: opts.tenantSlug }),
       } as never,
-      ip,
+      opts.ip,
     );
+  const outcome = (p: Promise<unknown>) =>
+    p.then(
+      () => 'ok',
+      (e) => `${e.getStatus()} ${e.message}`,
+    );
+  const WRONG = '401 Invalid credentials';
 
-  it('locks password login after 5 failures, even for the correct password', async () => {
+  it('5 failures from one client network lock it, answered exactly like a wrong password', async () => {
     const h = harness();
     for (let i = 0; i < 5; i++)
-      await expect(login(h, 'wrong-password')).rejects.toBeInstanceOf(
-        UnauthorizedException,
-      );
-    await tooMany(login(h, 'correct-password'));
+      expect(await outcome(login(h, 'wrong-password'))).toBe(WRONG);
+    const compare = jest.spyOn(bcryptModule, 'compare');
+    try {
+      expect(await outcome(login(h, 'correct-password'))).toBe(WRONG);
+      expect(compare).not.toHaveBeenCalled();
+    } finally {
+      compare.mockRestore();
+    }
     expect(h.audits.map((a) => a.action)).toContain('auth.lockout');
   });
 
   it('does not lock below the threshold', async () => {
     const h = harness();
     for (let i = 0; i < 4; i++)
-      await expect(login(h, 'wrong-password')).rejects.toBeInstanceOf(
-        UnauthorizedException,
-      );
-    await expect(login(h, 'correct-password')).resolves.toHaveProperty(
-      'access_token',
-    );
+      expect(await outcome(login(h, 'wrong-password'))).toBe(WRONG);
+    expect(await outcome(login(h, 'correct-password'))).toBe('ok');
   });
 
-  it('answers the same for an address with no account, so lockout cannot be used to find accounts', async () => {
+  it('unknown account, wrong password and locked network are indistinguishable; only the account cap answers 429', async () => {
     const known = harness();
     const unknown = harness();
     const seen = async (h: ReturnType<typeof harness>, email: string) => {
-      const out: Array<[number, string]> = [];
-      for (let i = 0; i < 7; i++)
-        await login(h, 'wrong-password', email).catch((e) =>
-          out.push([e.getStatus(), e.message]),
-        );
+      const out: string[] = [];
+      for (let i = 0; i < 8; i++)
+        out.push(await outcome(login(h, 'wrong-password', { email })));
       return out;
     };
-    expect(await seen(unknown, 'nobody@example.invalid')).toEqual(
-      await seen(known, 'staff@example.invalid'),
-    );
+    const a = await seen(known, 'staff@example.invalid');
+    expect(a).toEqual(Array(8).fill(WRONG));
+    expect(await seen(unknown, 'nobody@example.invalid')).toEqual(a);
     // Nothing is written to the audit trail for an address with no account.
     expect(unknown.audits).toHaveLength(0);
   });
 
-  it('counts per address (case-insensitive, with or without tenantSlug) and never stores the address', async () => {
+  it('counts per (tenant, e-mail): case-insensitive, shared with and without tenantSlug, nothing readable in the keys', async () => {
     const h = harness();
     for (let i = 0; i < 3; i++)
-      await login(h, 'wrong-password', 'Staff@Example.invalid').catch(
-        () => undefined,
+      await outcome(
+        login(h, 'wrong-password', {
+          email: 'Staff@Example.invalid',
+          ip: '203.0.113.9',
+        }),
       );
     for (let i = 0; i < 2; i++)
-      await h.svc
-        .login({
-          email: 'staff@example.invalid',
-          password: 'wrong-password',
+      await outcome(
+        login(h, 'wrong-password', {
           tenantSlug: 'tenant-a',
-        } as never)
-        .catch(() => undefined);
-    await tooMany(login(h, 'correct-password'));
+          ip: '203.0.113.9',
+        }),
+      );
+    expect(
+      await outcome(login(h, 'correct-password', { ip: '203.0.113.9' })),
+    ).toBe(WRONG);
     for (const key of h.counters.keys())
-      expect(key.toLowerCase()).not.toContain('staff');
-    // Another address is unaffected.
-    await expect(
-      login(h, 'wrong-password', 'other@example.invalid'),
-    ).rejects.toBeInstanceOf(UnauthorizedException);
+      expect(key).toMatch(/^auth:fail:login:[0-9a-f]{64}(:[0-9a-f]{64})?$/);
   });
 
-  const challenge = async (h: ReturnType<typeof enrolled>) =>
-    (
-      (await login(h, 'correct-password')) as unknown as {
-        mfa_token: string;
-      }
-    ).mfa_token;
+  it('the lock is per client network: another network still signs in; an IPv6 /64 is one network', async () => {
+    const h = harness();
+    for (let i = 0; i < 5; i++)
+      await outcome(
+        login(h, 'wrong-password', { ip: `2001:db8:1:2:${i}::${i + 1}` }),
+      );
+    expect(
+      await outcome(
+        login(h, 'correct-password', { ip: '2001:db8:1:2:ffff::9' }),
+      ),
+    ).toBe(WRONG);
+    expect(
+      await outcome(login(h, 'correct-password', { ip: '2001:db8:1:3::9' })),
+    ).toBe('ok');
+    expect(
+      await outcome(login(h, 'correct-password', { ip: '198.51.100.7' })),
+    ).toBe('ok');
+  });
 
-  it('an MFA challenge dies after 3 wrong codes, even for the right code', async () => {
+  it('a success clears only its own network counter; the account-wide counter keeps the failures', async () => {
+    const h = harness();
+    const accountKey = () =>
+      [...h.counters.keys()].find((k) => k.split(':').length === 4)!;
+    for (let round = 1; round <= 3; round++) {
+      for (let i = 0; i < 4; i++)
+        expect(
+          await outcome(login(h, 'wrong-password', { ip: '203.0.113.9' })),
+        ).toBe(WRONG);
+      // Failures from a second network are untouched by the first network's success.
+      await outcome(login(h, 'wrong-password', { ip: '198.51.100.7' }));
+      expect(
+        await outcome(login(h, 'correct-password', { ip: '203.0.113.9' })),
+      ).toBe('ok');
+      expect(h.counters.get(accountKey())).toBe(round * 5);
+    }
+    const clientKeys = [...h.counters.entries()].filter(
+      ([k]) => k.split(':').length === 5,
+    );
+    expect(clientKeys.map(([, v]) => v).sort()).toEqual([0, 3]);
+  });
+
+  it('30 failures on an account from anywhere: 429 for everyone, even with the right password, without delaying', async () => {
+    const h = harness();
+    const timers = jest.spyOn(global, 'setTimeout');
+    try {
+      for (let i = 0; i < 30; i++)
+        expect(
+          await outcome(login(h, 'wrong-password', { ip: `203.0.113.${i}` })),
+        ).toBe(WRONG);
+      expect(
+        await outcome(login(h, 'correct-password', { ip: '198.51.100.7' })),
+      ).toBe('429 Too many attempts — try again later');
+      expect(timers).not.toHaveBeenCalled();
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
+  it('the account cap is not reset by a success', async () => {
+    const h = harness();
+    for (let i = 0; i < 29; i++)
+      await outcome(login(h, 'wrong-password', { ip: `203.0.113.${i}` }));
+    expect(
+      await outcome(login(h, 'correct-password', { ip: '198.51.100.7' })),
+    ).toBe('ok');
+    await outcome(login(h, 'wrong-password', { ip: '192.0.2.1' }));
+    expect(
+      (
+        await outcome(login(h, 'correct-password', { ip: '198.51.100.7' }))
+      ).slice(0, 3),
+    ).toBe('429');
+  });
+
+  it("attempts against another tenant never touch this tenant's counters", async () => {
+    const h = harness();
+    for (let i = 0; i < 40; i++)
+      await outcome(
+        login(h, 'wrong-password', {
+          tenantSlug: 'another-tenant',
+          ip: '203.0.113.9',
+        }),
+      );
+    // Same e-mail, same network, the real tenant: unaffected (with and without the slug).
+    expect(
+      await outcome(
+        login(h, 'correct-password', {
+          tenantSlug: 'tenant-a',
+          ip: '203.0.113.9',
+        }),
+      ),
+    ).toBe('ok');
+    expect(
+      await outcome(login(h, 'correct-password', { ip: '203.0.113.9' })),
+    ).toBe('ok');
+  });
+
+  it('parallel guesses cannot slip past the limit: the attempt is reserved before the password check', async () => {
+    const h = harness();
+    const compare = jest.spyOn(bcryptModule, 'compare');
+    try {
+      const results = await Promise.all(
+        Array.from({ length: 20 }, () => outcome(login(h, 'wrong-password'))),
+      );
+      expect(results).toEqual(Array(20).fill(WRONG));
+      expect(compare).toHaveBeenCalledTimes(5);
+    } finally {
+      compare.mockRestore();
+    }
+  });
+});
+
+describe('AuthService: MFA code limits (per user, whatever the client address)', () => {
+  const challenge = async (h: ReturnType<typeof enrolled>, ip?: string) =>
+    (
+      (await h.svc.login(
+        {
+          email: 'staff@example.invalid',
+          password: 'correct-password',
+        } as never,
+        ip,
+      )) as unknown as { mfa_token: string }
+    ).mfa_token;
+  const userKey = 'auth:fail:mfa:u1';
+
+  it('5 failed codes lock MFA for the user until the window expires, across challenges and addresses', async () => {
     const h = enrolled();
-    const mfaToken = await challenge(h);
+    const first = await challenge(h, '203.0.113.9');
     for (let i = 0; i < 3; i++)
-      await expect(h.svc.verifyMfa(mfaToken, '000000')).rejects.toThrow(
+      await expect(h.svc.verifyMfa(first, '000000')).rejects.toThrow(
         'Invalid code',
       );
-    await expect(h.svc.verifyMfa(mfaToken, totp(h.secret))).rejects.toThrow(
+    const second = await challenge(h, '198.51.100.7');
+    for (let i = 0; i < 2; i++)
+      await expect(h.svc.verifyMfa(second, '000000')).rejects.toThrow(
+        'Invalid code',
+      );
+    await tooMany(
+      h.svc.verifyMfa(await challenge(h, '192.0.2.1'), totp(h.secret)),
+    );
+    expect(h.audits.map((a) => a.action)).toContain('auth.lockout');
+    expect(h.cache.incrBy).toHaveBeenCalledWith(userKey, 1, 900);
+  });
+
+  it('a challenge is dead after 5 misses, even for the right code', async () => {
+    const h = enrolled();
+    const t = await challenge(h);
+    for (let i = 0; i < 5; i++)
+      await expect(h.svc.verifyMfa(t, '000000')).rejects.toThrow(
+        'Invalid code',
+      );
+    // Even if the user's own window had expired, this challenge stays dead.
+    h.counters.delete(userKey);
+    await expect(h.svc.verifyMfa(t, totp(h.secret))).rejects.toThrow(
       /sign in again/,
     );
-    // A fresh challenge still works while the account is under its limit.
     await expect(
       h.svc.verifyMfa(await challenge(h), totp(h.secret)),
     ).resolves.toHaveProperty('access_token');
   });
 
-  it('locks MFA verification for the account after 5 wrong codes across challenges', async () => {
+  it('a correct code does not wipe earlier failures', async () => {
     const h = enrolled();
-    const first = await challenge(h);
-    for (let i = 0; i < 3; i++)
-      await h.svc.verifyMfa(first, '000000').catch(() => undefined);
-    const second = await challenge(h);
-    for (let i = 0; i < 2; i++)
-      await h.svc.verifyMfa(second, '000000').catch(() => undefined);
-    await tooMany(h.svc.verifyMfa(await challenge(h), totp(h.secret)));
-    expect(h.audits.map((a) => a.action)).toContain('auth.lockout');
-  });
-
-  it('wrong current codes on re-enrolment count toward the same MFA lock', async () => {
-    const h = enrolled();
-    for (let i = 0; i < 5; i++)
-      await h.svc.setupMfa('u1', '000000').catch(() => undefined);
-    await tooMany(h.svc.setupMfa('u1', totp(h.secret)));
-  });
-
-  it('the lock is per client address: failures elsewhere do not lock the owner out', async () => {
-    const h = harness();
-    for (let i = 0; i < 6; i++)
-      await login(h, 'wrong-password', undefined, '203.0.113.9').catch(
-        () => undefined,
-      );
-    await tooMany(login(h, 'correct-password', undefined, '203.0.113.9'));
-    await expect(
-      login(h, 'correct-password', undefined, '198.51.100.7'),
-    ).resolves.toHaveProperty('access_token');
-    for (const key of h.counters.keys())
-      expect(key).not.toMatch(/203\.0\.113|198\.51\.100/);
-  });
-
-  it('a successful sign-in resets the counters', async () => {
-    const h = harness();
-    for (let round = 0; round < 3; round++) {
-      for (let i = 0; i < 4; i++)
-        await expect(login(h, 'wrong-password')).rejects.toBeInstanceOf(
-          UnauthorizedException,
-        );
-      await expect(login(h, 'correct-password')).resolves.toHaveProperty(
-        'access_token',
-      );
-    }
-  });
-
-  it('parallel guesses cannot slip past the limit: the attempt is reserved before the check', async () => {
-    const h = harness();
-    const results = await Promise.allSettled(
-      Array.from({ length: 20 }, () => login(h, 'wrong-password')),
-    );
-    const statuses = results.map(
-      (r) => (r as PromiseRejectedResult).reason.getStatus() as number,
-    );
-    expect(statuses.filter((x) => x === 401)).toHaveLength(5);
-    expect(statuses.filter((x) => x === 429)).toHaveLength(15);
-    expect(h.prisma.user.findMany).toHaveBeenCalledTimes(5);
-  });
-
-  it('many addresses guessing one account slow it down but never lock its owner out', async () => {
-    const h = harness();
-    for (let i = 0; i < 14; i++)
-      await expect(
-        login(h, 'wrong-password', undefined, `203.0.113.${i}`),
-      ).rejects.toBeInstanceOf(UnauthorizedException);
-    // Attempts 11..14 across all addresses were delayed, progressively and bounded.
-    expect(h.sleep.mock.calls.map((c) => c[0])).toEqual([250, 500, 750, 1000]);
-    await expect(
-      login(h, 'correct-password', undefined, '198.51.100.7'),
-    ).resolves.toHaveProperty('access_token');
-    h.sleep.mockClear();
-    for (let i = 0; i < 40; i++)
-      await login(h, 'wrong-password', undefined, `192.0.2.${i}`).catch(
-        () => undefined,
-      );
-    expect(Math.max(...h.sleep.mock.calls.map((c) => c[0]))).toBe(3000);
-  });
-
-  it('the MFA lock is per client address, and a correct code resets it', async () => {
-    const h = enrolled();
-    for (let round = 0; round < 2; round++) {
-      const t = await challenge(h);
-      for (let i = 0; i < 3; i++)
-        await h.svc
-          .verifyMfa(t, '000000', '203.0.113.9')
-          .catch(() => undefined);
-    }
-    await tooMany(
-      h.svc.verifyMfa(await challenge(h), totp(h.secret), '203.0.113.9'),
-    );
-    await expect(
-      h.svc.verifyMfa(await challenge(h), totp(h.secret), '198.51.100.7'),
-    ).resolves.toHaveProperty('access_token');
-    // The success cleared the account's MFA counters for that client.
     const t = await challenge(h);
-    for (let i = 0; i < 3; i++)
-      await expect(
-        h.svc.verifyMfa(t, '000000', '198.51.100.7'),
-      ).rejects.toThrow('Invalid code');
+    for (let i = 0; i < 4; i++)
+      await h.svc.verifyMfa(t, '000000').catch(() => undefined);
+    await expect(h.svc.verifyMfa(t, totp(h.secret))).resolves.toHaveProperty(
+      'access_token',
+    );
+    expect(h.counters.get(userKey)).toBe(4);
+    const next = await challenge(h);
+    await expect(h.svc.verifyMfa(next, '000000')).rejects.toThrow(
+      'Invalid code',
+    );
+    await tooMany(h.svc.verifyMfa(next, '000000'));
   });
 
-  it('parallel wrong codes on one challenge: only the allowed number are even checked', async () => {
+  it('parallel wrong codes: only the allowed number are even checked', async () => {
     const h = enrolled();
     const t = await challenge(h);
     h.vault.decrypt.mockClear();
     const results = await Promise.allSettled(
-      Array.from({ length: 10 }, () => h.svc.verifyMfa(t, '000000')),
+      Array.from({ length: 12 }, () => h.svc.verifyMfa(t, '000000')),
     );
     expect(results.every((r) => r.status === 'rejected')).toBe(true);
-    expect(h.vault.decrypt).toHaveBeenCalledTimes(3);
+    expect(h.vault.decrypt).toHaveBeenCalledTimes(5);
+  });
+
+  it('wrong current codes on re-enrolment count toward the same lock', async () => {
+    const h = enrolled();
+    for (let i = 0; i < 5; i++)
+      await h.svc.setupMfa('u1', '000000').catch(() => undefined);
+    await tooMany(h.svc.setupMfa('u1', totp(h.secret)));
+    await tooMany(h.svc.verifyMfa(await challenge(h), totp(h.secret)));
   });
 });
 

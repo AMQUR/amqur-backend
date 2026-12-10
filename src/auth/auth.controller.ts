@@ -63,20 +63,16 @@ export class AuthController {
   @Public()
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('mfa/verify')
-  verifyMfa(@Body() dto: MfaVerifyDto, @Req() req: Request) {
-    return this.authService.verifyMfa(dto.mfa_token, dto.code, clientIp(req));
+  verifyMfa(@Body() dto: MfaVerifyDto) {
+    return this.authService.verifyMfa(dto.mfa_token, dto.code);
   }
 
   @UseGuards(RolesGuard)
   @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER', 'STAFF')
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('mfa/setup')
-  setupMfa(
-    @CurrentUser() user: AuthUser,
-    @Body() dto: MfaSetupDto,
-    @Req() req: Request,
-  ) {
-    return this.authService.setupMfa(user.sub, dto?.code, clientIp(req));
+  setupMfa(@CurrentUser() user: AuthUser, @Body() dto: MfaSetupDto) {
+    return this.authService.setupMfa(user.sub, dto?.code);
   }
 
   @UseGuards(RolesGuard)

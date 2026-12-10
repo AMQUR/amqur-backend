@@ -18,21 +18,55 @@ import { generateSecret, otpauthUri, verifyTotp } from './totp';
 import { ConfigCacheService } from '../cache/config-cache.service';
 
 /**
- * Attempt limits. Counters live in the shared cache (Redis when configured) and are bumped
- * BEFORE the credential is checked, so parallel requests cannot all slip under the limit.
+ * Attempt limits. Counters live in the shared cache (Redis when configured) and every attempt
+ * is reserved (atomic increment) BEFORE the credential is checked, so parallel requests cannot
+ * all slip under a limit. A success gives its own reservation back, so the counters hold
+ * failures.
  *
- * The hard lock is per (account, client address): knowing a staff e-mail is not enough to lock
- * its owner out from elsewhere. Across all addresses an account is only slowed down.
+ * Password sign-in, per (tenant, e-mail):
+ *  - LOGIN_CLIENT_MAX failures from one client network: further attempts from that network are
+ *    answered exactly like a wrong password. Cleared by a successful sign-in from that network.
+ *  - LOGIN_ACCOUNT_MAX failures from anywhere: 429. Never cleared by a success; it expires.
+ * MFA codes, per user and regardless of client address (the password was already proven):
+ *  - MFA_USER_MAX failures: 429 until the window expires.
+ *  - MFA_CHALLENGE_MAX misses on one challenge: a new sign-in is required.
  */
 const LOCK_WINDOW_SECONDS = 15 * 60;
-const LOCK_MAX_FAILURES = 5;
-/** Account-wide attempts in the window before answers are delayed, and how much. */
-const SLOWDOWN_AFTER = 10;
-const SLOWDOWN_STEP_MS = 250;
-const SLOWDOWN_MAX_MS = 3000;
-/** Wrong codes one MFA challenge survives before a new sign-in is required. */
-const MFA_CHALLENGE_MAX_MISSES = 3;
+const LOGIN_CLIENT_MAX = 5;
+const LOGIN_ACCOUNT_MAX = 30;
+const MFA_USER_MAX = 5;
+const MFA_CHALLENGE_MAX = 5;
 const MFA_CHALLENGE_TTL_SECONDS = 5 * 60;
+
+/**
+ * The network a client address belongs to, for attempt counting: an IPv4 address as is, an
+ * IPv6 address as its /64 (one subscriber holds a whole /64 and can rotate freely inside it).
+ */
+export function clientNetwork(ip: string): string {
+  const raw = (ip ?? '').trim().toLowerCase().replace(/%.*$/, '');
+  if (!raw.includes(':')) return raw || 'unknown';
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(raw);
+  if (mapped) return mapped[1];
+  const [head, tail] = raw.split('::') as [string, string | undefined];
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  const groups =
+    tail === undefined
+      ? left
+      : [
+          ...left,
+          ...Array<string>(Math.max(0, 8 - left.length - right.length)).fill(
+            '0',
+          ),
+          ...right,
+        ];
+  if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g)))
+    return raw;
+  return `${groups
+    .slice(0, 4)
+    .map((g) => g.replace(/^0+(?=.)/, ''))
+    .join(':')}::/64`;
+}
 
 type EncryptedSecret = { ciphertext: string; iv: string; authTag: string };
 
@@ -79,50 +113,41 @@ export class AuthService {
     );
   }
 
-  /** Test seam: the progressive delay. */
-  protected sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-  }
-
   /**
-   * Counter keys for one subject (an e-mail address, or a user id for MFA) seen from one client
-   * address. Digests only: no e-mail or IP address is stored in the cache.
+   * Reserves one password attempt on both counters before the password is looked at.
+   * Throws 429 on the account-wide cap; `locked` = this client network has used its attempts
+   * (the caller answers as for a wrong password). No e-mail or address is stored: digests only.
    */
-  private attemptKeys(kind: 'login' | 'mfa', subject: string, ip: string) {
-    const account = `auth:fail:${kind}:${this.hashToken(subject)}`;
-    return { account, client: `${account}:${this.hashToken(ip)}` };
-  }
-
-  /**
-   * Reserves one attempt, atomically, before anything is verified. Throws 429 when this client
-   * has used its attempts for the subject; slows the answer when the subject is under attack
-   * from many addresses. Returns the attempt number for this client.
-   */
-  private async reserveAttempt(keys: {
-    account: string;
-    client: string;
-  }): Promise<number> {
+  private async reserveLogin(tenantKey: string, email: string, ip: string) {
+    const accountKey = `auth:fail:login:${this.hashToken(`${tenantKey}|${email}`)}`;
+    const clientKey = `${accountKey}:${this.hashToken(clientNetwork(ip))}`;
     const [mine, all] = await Promise.all([
-      this.cache.incrBy(keys.client, 1, LOCK_WINDOW_SECONDS),
-      this.cache.incrBy(keys.account, 1, LOCK_WINDOW_SECONDS),
+      this.cache.incrBy(clientKey, 1, LOCK_WINDOW_SECONDS),
+      this.cache.incrBy(accountKey, 1, LOCK_WINDOW_SECONDS),
     ]);
-    if (mine > LOCK_MAX_FAILURES) throw this.tooManyAttempts();
-    if (all > SLOWDOWN_AFTER)
-      await this.sleep(
-        Math.min(SLOWDOWN_MAX_MS, (all - SLOWDOWN_AFTER) * SLOWDOWN_STEP_MS),
-      );
-    return mine;
+    if (all > LOGIN_ACCOUNT_MAX) throw this.tooManyAttempts();
+    return {
+      accountKey,
+      clientKey,
+      attempt: mine,
+      locked: mine > LOGIN_CLIENT_MAX,
+    };
   }
 
-  /** A success clears both counters (a 1-second zero replaces the running count). */
-  private async clearAttempts(keys: {
-    account: string;
-    client: string;
-  }): Promise<void> {
-    await Promise.all([
-      this.cache.setJson(keys.client, 0, 1),
-      this.cache.setJson(keys.account, 0, 1),
-    ]);
+  /** Reserves one MFA-code attempt for the user, whatever address it comes from. */
+  private async reserveMfa(userId: string): Promise<number> {
+    const n = await this.cache.incrBy(
+      `auth:fail:mfa:${userId}`,
+      1,
+      LOCK_WINDOW_SECONDS,
+    );
+    if (n > MFA_USER_MAX) throw this.tooManyAttempts();
+    return n;
+  }
+
+  /** A correct code gives its own reservation back; earlier failures stay until they expire. */
+  private async releaseMfa(userId: string): Promise<void> {
+    await this.cache.incrBy(`auth:fail:mfa:${userId}`, -1, LOCK_WINDOW_SECONDS);
   }
 
   /** Audit entry when a client's last allowed attempt on a known account has failed. */
@@ -131,7 +156,7 @@ export class AuthService {
     kind: 'login' | 'mfa',
     user?: { id: string; tenantId: string } | null,
   ): Promise<void> {
-    if (attempt !== LOCK_MAX_FAILURES || !user) return;
+    if (attempt !== LOGIN_CLIENT_MAX || !user) return;
     try {
       await this.prisma.auditLog.create({
         data: {
@@ -415,61 +440,62 @@ export class AuthService {
 
   async login(dto: LoginDto, clientIp = 'unknown') {
     const email = dto.email.toLowerCase();
-    // Reserved before any lookup, so the answer is the same whether or not an account exists.
-    const keys = this.attemptKeys('login', email, clientIp);
-    const attempt = await this.reserveAttempt(keys);
 
+    // Which account is meant (no credential is checked yet).
+    let user: Prisma.UserGetPayload<object> | null = null;
+    let ambiguous = false;
     if (dto.tenantSlug) {
-      const user = await this.prisma.user.findFirst({
+      user = await this.prisma.user.findFirst({
         where: {
           email,
           tenant: { slug: dto.tenantSlug },
         },
       });
-      if (!user || !user.isActive) {
-        if (user) await this.auditFailedLogin(user, 'inactive_account');
-        await this.auditLockout(attempt, 'login', user);
-        throw new UnauthorizedException('Invalid credentials');
-      }
-      const passwordValid = await bcrypt.compare(dto.password, user.password);
-      if (!passwordValid) {
-        await this.auditFailedLogin(user, 'wrong_password');
-        await this.auditLockout(attempt, 'login', user);
-        throw new UnauthorizedException('Invalid credentials');
-      }
-      await this.clearAttempts(keys);
-      return this.completePasswordLogin(user);
+    } else {
+      const matches = await this.prisma.user.findMany({
+        where: { email },
+        take: 5,
+      });
+      ambiguous = matches.length > 1;
+      user = matches.length === 1 ? matches[0] : null;
     }
 
-    const matches = await this.prisma.user.findMany({
-      where: { email },
-      take: 5,
-    });
+    // Counters are per (tenant, e-mail): the resolved tenant when the account exists (so signing
+    // in with or without tenantSlug shares one counter), else the slug that was sent. A sign-in
+    // to one tenant never touches another tenant's counters. Reserved before the password check.
+    const tenantKey = user
+      ? `id:${user.tenantId}`
+      : `slug:${(dto.tenantSlug ?? '').trim().toLowerCase()}`;
+    const gate = await this.reserveLogin(tenantKey, email, clientIp);
+    const fail = async () => {
+      await this.auditLockout(gate.attempt, 'login', user);
+      return new UnauthorizedException('Invalid credentials');
+    };
 
-    if (matches.length === 0) {
-      throw new UnauthorizedException('Invalid credentials');
-    }
-
-    if (matches.length > 1) {
+    // A locked client network gets the same answer as a wrong password, for any account state.
+    if (gate.locked) throw await fail();
+    if (ambiguous) {
       throw new UnauthorizedException(
         'Multiple accounts found for this email — provide tenantSlug',
       );
     }
-
-    const user = matches[0];
+    if (!user) throw await fail();
     if (!user.isActive) {
       await this.auditFailedLogin(user, 'inactive_account');
-      await this.auditLockout(attempt, 'login', user);
-      throw new UnauthorizedException('Invalid credentials');
+      throw await fail();
     }
     const passwordValid = await bcrypt.compare(dto.password, user.password);
     if (!passwordValid) {
       await this.auditFailedLogin(user, 'wrong_password');
-      await this.auditLockout(attempt, 'login', user);
-      throw new UnauthorizedException('Invalid credentials');
+      throw await fail();
     }
 
-    await this.clearAttempts(keys);
+    // Success: this network's counter is cleared and this attempt is given back to the
+    // account-wide counter, which is otherwise left to expire (never reset by a success).
+    await Promise.all([
+      this.cache.setJson(gate.clientKey, 0, 1),
+      this.cache.incrBy(gate.accountKey, -1, LOCK_WINDOW_SECONDS),
+    ]);
     return this.completePasswordLogin(user);
   }
 
@@ -504,7 +530,7 @@ export class AuthService {
       .digest('hex');
   }
 
-  async verifyMfa(mfaToken: string, code: string, clientIp = 'unknown') {
+  async verifyMfa(mfaToken: string, code: string) {
     let payload: { sub?: string; typ?: string; jti?: string };
     try {
       payload = await this.jwt.verifyAsync(mfaToken);
@@ -526,10 +552,9 @@ export class AuthService {
       1,
       MFA_CHALLENGE_TTL_SECONDS,
     );
-    if (tries > MFA_CHALLENGE_MAX_MISSES)
+    if (tries > MFA_CHALLENGE_MAX)
       throw new UnauthorizedException('MFA challenge expired — sign in again');
-    const keys = this.attemptKeys('mfa', user.id, clientIp);
-    const attempt = await this.reserveAttempt(keys);
+    const attempt = await this.reserveMfa(user.id);
     const factor = await this.consumeSecondFactor(user, code);
     if (factor === 'replayed' || factor === null) {
       await this.auditLockout(attempt, 'mfa', user);
@@ -548,7 +573,7 @@ export class AuthService {
       });
       throw new UnauthorizedException('Invalid code');
     }
-    await this.clearAttempts(keys);
+    await this.releaseMfa(user.id);
     await this.prisma.auditLog.create({
       data: {
         tenantId: user.tenantId,
@@ -608,7 +633,7 @@ export class AuthService {
    * Starts enrolment. A user who is already enrolled must prove the CURRENT factor (TOTP or a
    * recovery code) first: a stolen session alone cannot replace the authenticator.
    */
-  async setupMfa(userId: string, currentCode?: string, clientIp = 'unknown') {
+  async setupMfa(userId: string, currentCode?: string) {
     const user = await this.prisma.user.findUniqueOrThrow({
       where: { id: userId },
     });
@@ -622,11 +647,10 @@ export class AuthService {
         throw new ForbiddenException('mfa_reset_required');
       if (!currentCode)
         throw new ForbiddenException('mfa_current_code_required');
-      const keys = this.attemptKeys('mfa', user.id, clientIp);
-      const attempt = await this.reserveAttempt(keys);
+      const attempt = await this.reserveMfa(user.id);
       const factor = await this.consumeSecondFactor(user, currentCode);
       const ok = factor === 'totp' || factor === 'recovery';
-      if (ok) await this.clearAttempts(keys);
+      if (ok) await this.releaseMfa(user.id);
       else await this.auditLockout(attempt, 'mfa', user);
       await this.prisma.auditLog.create({
         data: {

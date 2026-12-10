@@ -38,29 +38,10 @@ describe('AuthController passes the throttler client address to the attempt limi
     else process.env.TRUST_X_REAL_IP = prev;
   });
 
-  it('login, mfa/verify and mfa/setup use req.ip unless the edge header is trusted', () => {
+  it('login uses req.ip unless the edge header is trusted', () => {
     const dto = { email: 'staff@example.invalid', password: 'x' };
     void controller.login(dto as never, req as never);
     expect(service.login).toHaveBeenCalledWith(dto, '198.51.100.7');
-    void controller.verifyMfa(
-      { mfa_token: 't', code: '123456' } as never,
-      req as never,
-    );
-    expect(service.verifyMfa).toHaveBeenCalledWith(
-      't',
-      '123456',
-      '198.51.100.7',
-    );
-    void controller.setupMfa(
-      { sub: 'u1' } as never,
-      { code: '123456' } as never,
-      req as never,
-    );
-    expect(service.setupMfa).toHaveBeenCalledWith(
-      'u1',
-      '123456',
-      '198.51.100.7',
-    );
   });
 
   it('uses X-Real-IP only when TRUST_X_REAL_IP=true (same rule as the throttler)', () => {
