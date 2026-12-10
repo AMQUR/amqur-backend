@@ -5,6 +5,12 @@ import {
   NOT_REAL_DELIVERY,
   REAL_DELIVERY,
 } from '../../integrations/adf/real-delivery';
+import {
+  exceptOfConversations,
+  exceptOfLeads,
+  findSyntheticTraffic,
+  NO_SYNTHETIC,
+} from '../synthetic-traffic';
 
 /**
  * Counts for the funnel. Every query is scoped to the caller's tenant (and rooftop when the
@@ -18,13 +24,21 @@ export class LeadFunnelService {
     scope: { tenantId: string; locationId: string | null },
     windowDays: number,
     now: Date = new Date(),
-  ): Promise<LeadFunnel> {
+    opts: { includeSynthetic?: boolean } = {},
+  ): Promise<LeadFunnel & { syntheticExcluded: boolean }> {
     const since = new Date(now.getTime() - windowDays * 86_400_000);
     const where = {
       tenantId: scope.tenantId,
       ...(scope.locationId ? { locationId: scope.locationId } : {}),
     };
-    const inWindow = { ...where, createdAt: { gte: since } };
+    // Test traffic (conversations flagged synthetic, and what came out of them) is left out
+    // unless the caller asks for it. With nothing flagged this adds no filter at all.
+    const synthetic = opts.includeSynthetic
+      ? NO_SYNTHETIC
+      : await findSyntheticTraffic(this.prisma, scope.tenantId, since);
+    const window = { ...where, createdAt: { gte: since } };
+    const inWindow = { ...window, ...exceptOfLeads(synthetic) };
+    const ofConversation = { ...window, ...exceptOfConversations(synthetic) };
     // "Real" is decided by HOW the hand-off was made, not only by where the route points: the
     // delivery was sent by the LIVE transport (`deliveryMode = 'live'`) AND on a PRODUCTION
     // route. Anything a sandbox transport acknowledged — whatever the route says — and anything
@@ -44,7 +58,7 @@ export class LeadFunnelService {
       appointments,
       confirmed,
     ] = await Promise.all([
-      this.prisma.lead.count({ where: inWindow }),
+      this.prisma.lead.count({ where: ofConversation }),
       this.prisma.leadDelivery.count({ where: inWindow }),
       this.prisma.leadDelivery.count({
         where: { ...inWindow, acceptedAt: { not: null }, ...real },
@@ -75,9 +89,9 @@ export class LeadFunnelService {
       this.prisma.leadDelivery.count({
         where: { ...inWindow, status: { in: ['FAILED', 'DEAD'] } },
       }),
-      this.prisma.appointment.count({ where: inWindow }),
+      this.prisma.appointment.count({ where: ofConversation }),
       this.prisma.appointment.findMany({
-        where: { ...inWindow, status: 'CONFIRMED' },
+        where: { ...ofConversation, status: 'CONFIRMED' },
         select: {
           id: true,
           providerReceipts: {
@@ -99,7 +113,7 @@ export class LeadFunnelService {
       else staff += 1;
     }
 
-    return buildLeadFunnel(
+    const funnel = buildLeadFunnel(
       {
         leads,
         deliveriesQueued,
@@ -118,5 +132,6 @@ export class LeadFunnelService {
       windowDays,
       since,
     );
+    return { ...funnel, syntheticExcluded: !opts.includeSynthetic };
   }
 }

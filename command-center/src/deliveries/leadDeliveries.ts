@@ -99,6 +99,30 @@ const SUMMARY: Record<LeadDeliveryStatus, string> = {
 };
 export const statusSummary = (s: LeadDeliveryStatus): string => SUMMARY[s] ?? s;
 
+/**
+ * Short badge labels for lists. Each state keeps its own name: "accepted by mail provider" is
+ * not "delivered", and neither is "CRM matched". There is deliberately no generic "Success".
+ */
+const SHORT_LABEL: Record<LeadDeliveryStatus, string> = {
+  QUEUED: 'Queued',
+  SENT: 'Sent',
+  ACCEPTED: 'Accepted by mail provider',
+  DELIVERED: 'Delivered',
+  CRM_PARSED: 'CRM parsed',
+  CRM_MATCHED: 'CRM matched',
+  CRM_REJECTED: 'CRM rejected',
+  FAILED: 'Failed',
+  DEAD: 'Failed (stopped retrying)',
+  BLOCKED: 'Blocked',
+};
+export const statusLabel = (s: LeadDeliveryStatus): string => SHORT_LABEL[s] ?? s;
+
+/** Latest delivery per lead, from GET /ops/leads/delivery-status. */
+export type LeadDeliveryStatusMap = Record<
+  string,
+  { deliveryId: string; status: LeadDeliveryStatus; deliveryMode: 'sandbox' | 'live' | null; at: string }
+>;
+
 export function statusTone(s: LeadDeliveryStatus): 'ok' | 'warn' | 'bad' | 'info' | 'neutral' {
   if (s === 'CRM_MATCHED') return 'ok';
   if (s === 'CRM_REJECTED' || s === 'DEAD') return 'bad';

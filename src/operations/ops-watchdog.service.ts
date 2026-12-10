@@ -1,0 +1,686 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { Cron, CronExpression } from '@nestjs/schedule';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+import { LlmRouterService } from '../ai/llm-router.service';
+import { MetricsService } from '../observability/metrics.service';
+import {
+  OpsAlertService,
+  OpsAlertSeverity,
+} from '../observability/ops-alert.service';
+import { OpsStateStore } from '../observability/ops-state.store';
+import { DIAL_DIFFERENCE_FEED_SOURCES } from '../integrations/vauto/dial-difference-feed-map';
+import { RESEND_MONITOR_STATE_KEY } from '../integrations/adf/resend-delivery-monitor.service';
+
+export const WORKER_HEARTBEAT_KEY = 'worker.heartbeat';
+
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+/** How far back "newly failed" looks. A row older than this no longer raises a condition. */
+const EVENT_LOOKBACK_MS = 24 * HOUR;
+/** Accepted-but-undelivered mail older than this is history, not an open condition. */
+const ACCEPTED_LOOKBACK_MS = 7 * 24 * HOUR;
+const MONITOR_STATE_FRESH_MS = 24 * HOUR;
+const SAMPLE_IDS = 5;
+
+export type WatchdogScope = {
+  /** null/undefined = every tenant (the worker tick, or a SUPER_ADMIN read). */
+  tenantId?: string | null;
+  locationId?: string | null;
+};
+
+export type OpsCondition = {
+  code: string;
+  severity: OpsAlertSeverity;
+  tenantId: string | null;
+  tenantSlug: string | null;
+  /** Feed key / provider id when one tenant can hold several instances of a condition. */
+  subject: string | null;
+  summary: string;
+  /** Slugs, counts, ids and ages only. Never customer data. */
+  context: Record<string, string | number | boolean | null>;
+  /**
+   * Set for event-type conditions (something newly failed). The alert repeats only when
+   * something newer than the last alert exists; state-type conditions repeat each window.
+   */
+  newestAt?: Date;
+};
+
+export type FeedHealth = {
+  feedSourceKey: string;
+  tenantId: string;
+  tenantSlug: string;
+  lastSuccessAt: Date | null;
+  lastSuccessAgeMinutes: number | null;
+  lastRunAt: Date | null;
+  stale: boolean;
+};
+
+export type WatchdogConfig = {
+  enabled: boolean;
+  acceptedStaleMs: number;
+  escalationUnnotifiedMs: number;
+  feedStaleMs: number;
+  heartbeatStaleMs: number;
+  realertMs: number;
+};
+
+function positive(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+export function readWatchdogConfig(
+  env: Record<string, string | undefined> = process.env,
+): WatchdogConfig {
+  return {
+    enabled: env.OPS_WATCHDOG_ENABLED !== 'false',
+    acceptedStaleMs: positive(env.OPS_WATCHDOG_ACCEPTED_STALE_HOURS, 2) * HOUR,
+    escalationUnnotifiedMs:
+      positive(env.OPS_WATCHDOG_ESCALATION_UNNOTIFIED_MINUTES, 15) * MIN,
+    feedStaleMs: positive(env.OPS_WATCHDOG_FEED_STALE_HOURS, 3) * HOUR,
+    heartbeatStaleMs:
+      positive(env.OPS_WATCHDOG_HEARTBEAT_STALE_MINUTES, 15) * MIN,
+    // Never more often than hourly per condition + tenant.
+    realertMs:
+      Math.max(60, positive(env.OPS_WATCHDOG_REALERT_MINUTES, 60)) * MIN,
+  };
+}
+
+const ageMin = (from: Date | null | undefined, now: Date): number | null =>
+  from ? Math.max(0, Math.round((now.getTime() - from.getTime()) / MIN)) : null;
+
+/**
+ * Operations watchdog. One scheduled tick looks for conditions nobody would otherwise hear
+ * about — leads that did not reach the store, handoffs nobody was told about, a feed that
+ * stopped arriving, a model budget that ran out — and raises each at most once per hour per
+ * condition and tenant. With OPS_ALERT_WEBHOOK_URL unset it still writes one structured WARN
+ * per condition per hour, and `evaluate()` backs the staff System status endpoint.
+ */
+@Injectable()
+export class OpsWatchdogService {
+  private readonly logger = new Logger(OpsWatchdogService.name);
+  private running = false;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly alerts: OpsAlertService,
+    private readonly state: OpsStateStore,
+    private readonly llm: LlmRouterService,
+    private readonly metrics: MetricsService,
+  ) {}
+
+  /** Runs in the process that owns background work (same gate as the other worker crons). */
+  @Cron(CronExpression.EVERY_5_MINUTES)
+  async tick(): Promise<void> {
+    const cfg = readWatchdogConfig();
+    if (!cfg.enabled || this.running) return;
+    this.running = true;
+    try {
+      if (process.env.OUTBOX_PROCESSOR_ENABLED === 'false') {
+        // An API replica cannot vouch for the worker's data sweeps, but it is the only process
+        // left to notice that the worker itself has stopped.
+        const stale = await this.heartbeatCondition(new Date(), cfg);
+        if (stale) await this.raise(stale, new Date(), cfg);
+        return;
+      }
+      await this.beat();
+      await this.run(new Date(), cfg);
+    } catch {
+      this.logger.warn('ops watchdog tick failed');
+    } finally {
+      this.running = false;
+    }
+  }
+
+  /** Liveness beat of the process that runs background work. */
+  async beat(now: Date = new Date()): Promise<void> {
+    await this.state.set(
+      WORKER_HEARTBEAT_KEY,
+      { role: process.env.PROCESS_ROLE || 'all' },
+      now,
+    );
+  }
+
+  async run(
+    now: Date = new Date(),
+    cfg: WatchdogConfig = readWatchdogConfig(),
+  ): Promise<{ conditions: number; raised: number }> {
+    const conditions = await this.evaluate({}, now, cfg);
+    let raised = 0;
+    for (const c of conditions) if (await this.raise(c, now, cfg)) raised++;
+    this.metrics.increment('ops.watchdog.ticks');
+    if (raised) this.metrics.increment('ops.watchdog.raised', raised);
+    return { conditions: conditions.length, raised };
+  }
+
+  private cooldownKey(c: OpsCondition): string {
+    return `alert:${c.code}:${c.tenantId ?? 'global'}${c.subject ? `:${c.subject}` : ''}`;
+  }
+
+  /** Log + alert one condition if its hourly slot is free. Returns whether it was raised. */
+  async raise(
+    c: OpsCondition,
+    now: Date,
+    cfg: WatchdogConfig = readWatchdogConfig(),
+  ): Promise<boolean> {
+    const key = this.cooldownKey(c);
+    const claim = await this.state.claim(
+      key,
+      cfg.realertMs,
+      now,
+      c.newestAt ?? null,
+    );
+    if (!claim) return false;
+    const context = {
+      tenant: c.tenantSlug,
+      ...(c.subject ? { subject: c.subject } : {}),
+      ...c.context,
+    };
+    this.logger.warn(
+      `ops_condition ${JSON.stringify({ code: c.code, severity: c.severity, ...context })}`,
+    );
+    if (!this.alerts.webhookConfigured()) return true;
+    const sent = await this.alerts.notify({
+      code: c.code,
+      severity: c.severity,
+      summary: c.summary,
+      context,
+    });
+    // A webhook outage must not swallow the alert for a whole hour.
+    if (!sent.delivered && sent.reason === 'delivery_failed')
+      await this.state
+        .release(key, now, claim.previousAt)
+        .catch(() => undefined);
+    return true;
+  }
+
+  /**
+   * Current conditions for a scope. Read-only; safe to call from a request. A check that
+   * fails is skipped (and counted) rather than hiding the others.
+   */
+  async evaluate(
+    scope: WatchdogScope = {},
+    now: Date = new Date(),
+    cfg: WatchdogConfig = readWatchdogConfig(),
+  ): Promise<OpsCondition[]> {
+    const checks: Array<() => Promise<OpsCondition[]>> = [
+      () => this.deliveryFailures(scope, now),
+      () => this.acceptedNotDelivered(scope, now, cfg),
+      () => this.monitorUnavailable(now),
+      () => this.outboxDead(scope, now),
+      () => this.unnotifiedEscalations(scope, now, cfg),
+      async () =>
+        this.feedConditions(await this.feedHealth(scope, now, cfg), cfg),
+      () => this.llmConditions(scope),
+      async () => {
+        const c = await this.heartbeatCondition(now, cfg);
+        return c ? [c] : [];
+      },
+    ];
+    const out: OpsCondition[] = [];
+    for (const check of checks) {
+      try {
+        out.push(...(await check()));
+      } catch {
+        this.metrics.increment('ops.watchdog.check_failed');
+      }
+    }
+    const slugs = await this.slugs(out.map((c) => c.tenantId));
+    for (const c of out)
+      if (c.tenantId && !c.tenantSlug)
+        c.tenantSlug = slugs.get(c.tenantId) ?? null;
+    return out;
+  }
+
+  private async slugs(ids: Array<string | null>): Promise<Map<string, string>> {
+    const wanted = [...new Set(ids.filter((x): x is string => !!x))];
+    if (!wanted.length) return new Map();
+    const rows = await this.prisma.tenant.findMany({
+      where: { id: { in: wanted } },
+      select: { id: true, slug: true },
+    });
+    return new Map(rows.map((t) => [t.id, t.slug]));
+  }
+
+  private where(scope: WatchdogScope, withLocation = true) {
+    return {
+      ...(scope.tenantId ? { tenantId: scope.tenantId } : {}),
+      ...(withLocation && scope.locationId
+        ? { locationId: scope.locationId }
+        : {}),
+    };
+  }
+
+  /** LeadDelivery rows that newly ended up DEAD, FAILED or BLOCKED. */
+  private async deliveryFailures(
+    scope: WatchdogScope,
+    now: Date,
+  ): Promise<OpsCondition[]> {
+    const where: Prisma.LeadDeliveryWhereInput = {
+      ...this.where(scope),
+      status: { in: ['DEAD', 'FAILED', 'BLOCKED'] },
+      updatedAt: { gte: new Date(now.getTime() - EVENT_LOOKBACK_MS) },
+    };
+    const groups = await this.prisma.leadDelivery.groupBy({
+      by: ['tenantId', 'status'],
+      where,
+      _count: { _all: true },
+      _max: { updatedAt: true },
+    });
+    if (!groups.length) return [];
+    const sample = await this.prisma.leadDelivery.findMany({
+      where,
+      orderBy: { updatedAt: 'desc' },
+      take: 60,
+      select: { id: true, tenantId: true, status: true },
+    });
+    const meta = {
+      DEAD: {
+        code: 'lead_delivery.dead',
+        severity: 'critical' as const,
+        summary:
+          'Lead deliveries stopped retrying. These leads did not reach the store.',
+      },
+      FAILED: {
+        code: 'lead_delivery.failed',
+        severity: 'warning' as const,
+        summary: 'Lead deliveries failed to send and are waiting to retry.',
+      },
+      BLOCKED: {
+        code: 'lead_delivery.blocked',
+        severity: 'warning' as const,
+        summary: 'Lead deliveries were blocked before sending.',
+      },
+    };
+    return groups.map((g) => {
+      const m = meta[g.status as keyof typeof meta];
+      const newest = g._max.updatedAt ?? now;
+      return {
+        code: m.code,
+        severity: m.severity,
+        tenantId: g.tenantId,
+        tenantSlug: null,
+        subject: null,
+        summary: m.summary,
+        context: {
+          count: g._count._all,
+          windowHours: EVENT_LOOKBACK_MS / HOUR,
+          newestAgeMinutes: ageMin(newest, now),
+          deliveryIds: sample
+            .filter((s) => s.tenantId === g.tenantId && s.status === g.status)
+            .slice(0, SAMPLE_IDS)
+            .map((s) => s.id)
+            .join(','),
+        },
+        newestAt: newest,
+      };
+    });
+  }
+
+  /** Mail a provider accepted that it has not reported delivered after the threshold. */
+  private async acceptedNotDelivered(
+    scope: WatchdogScope,
+    now: Date,
+    cfg: WatchdogConfig,
+  ): Promise<OpsCondition[]> {
+    const groups = await this.prisma.leadDelivery.groupBy({
+      by: ['tenantId'],
+      where: {
+        ...this.where(scope),
+        status: 'ACCEPTED',
+        deliveryMode: 'live',
+        // Only a provider whose delivery status AMQUR can read. Plain SMTP never reports it.
+        providerName: 'resend',
+        acceptedAt: {
+          gte: new Date(now.getTime() - ACCEPTED_LOOKBACK_MS),
+          lt: new Date(now.getTime() - cfg.acceptedStaleMs),
+        },
+      },
+      _count: { _all: true },
+      _min: { acceptedAt: true },
+    });
+    return groups.map((g) => ({
+      code: 'lead_delivery.accepted_not_delivered',
+      severity: 'warning' as const,
+      tenantId: g.tenantId,
+      tenantSlug: null,
+      subject: null,
+      summary:
+        'Lead deliveries were accepted by the mail provider but are not confirmed delivered.',
+      context: {
+        count: g._count._all,
+        thresholdHours: cfg.acceptedStaleMs / HOUR,
+        oldestAgeMinutes: ageMin(g._min.acceptedAt, now),
+      },
+    }));
+  }
+
+  /** The delivery monitor said its key cannot read message status. */
+  private async monitorUnavailable(now: Date): Promise<OpsCondition[]> {
+    const row = await this.state.get(RESEND_MONITOR_STATE_KEY);
+    if (
+      row?.value.state !== 'unauthorized' ||
+      now.getTime() - row.at.getTime() > MONITOR_STATE_FRESH_MS
+    )
+      return [];
+    return [
+      {
+        code: 'lead_delivery.monitor_unavailable',
+        severity: 'warning',
+        tenantId: null,
+        tenantSlug: null,
+        subject: 'resend',
+        summary:
+          'Delivery monitoring unavailable: the mail provider key cannot read message status. Accepted mail will never show as delivered until the key is replaced.',
+        context: {
+          provider: 'resend',
+          httpStatus:
+            typeof row.value.httpStatus === 'number'
+              ? row.value.httpStatus
+              : null,
+          lastObservedAgeMinutes: ageMin(row.at, now),
+        },
+      },
+    ];
+  }
+
+  private async outboxDead(
+    scope: WatchdogScope,
+    now: Date,
+  ): Promise<OpsCondition[]> {
+    const groups = await this.prisma.outboxEvent.groupBy({
+      by: ['tenantId', 'topic'],
+      where: {
+        ...this.where(scope, false),
+        status: 'DEAD',
+        updatedAt: { gte: new Date(now.getTime() - EVENT_LOOKBACK_MS) },
+      },
+      _count: { _all: true },
+      _max: { updatedAt: true },
+    });
+    const byTenant = new Map<
+      string,
+      { count: number; newest: Date; topics: string[] }
+    >();
+    for (const g of groups) {
+      const t = byTenant.get(g.tenantId) ?? {
+        count: 0,
+        newest: new Date(0),
+        topics: [],
+      };
+      t.count += g._count._all;
+      if (g._max.updatedAt && g._max.updatedAt > t.newest)
+        t.newest = g._max.updatedAt;
+      t.topics.push(`${g.topic}:${g._count._all}`);
+      byTenant.set(g.tenantId, t);
+    }
+    return [...byTenant].map(([tenantId, t]) => ({
+      code: 'outbox.dead',
+      severity: 'critical' as const,
+      tenantId,
+      tenantSlug: null,
+      subject: null,
+      summary:
+        'Background jobs were dead-lettered after exhausting their retries.',
+      context: {
+        count: t.count,
+        windowHours: EVENT_LOOKBACK_MS / HOUR,
+        topics: t.topics.sort().slice(0, 10).join(','),
+        newestAgeMinutes: ageMin(t.newest, now),
+      },
+      newestAt: t.newest,
+    }));
+  }
+
+  /** Handoffs that are open and that nobody was notified about. */
+  private async unnotifiedEscalations(
+    scope: WatchdogScope,
+    now: Date,
+    cfg: WatchdogConfig,
+  ): Promise<OpsCondition[]> {
+    const groups = await this.prisma.escalation.groupBy({
+      by: ['tenantId'],
+      where: {
+        ...this.where(scope),
+        status: 'OPEN',
+        notifiedAt: null,
+        createdAt: {
+          lt: new Date(now.getTime() - cfg.escalationUnnotifiedMs),
+        },
+      },
+      _count: { _all: true },
+      _min: { createdAt: true },
+    });
+    return groups.map((g) => ({
+      code: 'escalation.unnotified',
+      severity: 'critical' as const,
+      tenantId: g.tenantId,
+      tenantSlug: null,
+      subject: null,
+      summary:
+        'Customer handoffs are open and no one has been notified about them.',
+      context: {
+        count: g._count._all,
+        thresholdMinutes: cfg.escalationUnnotifiedMs / MIN,
+        oldestAgeMinutes: ageMin(g._min.createdAt, now),
+      },
+    }));
+  }
+
+  /**
+   * Last successful import per expected vAuto feed. A feed is expected when its rooftop exists
+   * here and either ingestion is enabled in this process or the feed has run before (the API
+   * replica may not carry the worker's SFTP switch). An unchanged vendor export writes no new
+   * run, so the threshold must stay above the vendor's export interval.
+   */
+  async feedHealth(
+    scope: WatchdogScope = {},
+    now: Date = new Date(),
+    cfg: WatchdogConfig = readWatchdogConfig(),
+  ): Promise<FeedHealth[]> {
+    const tenants = await this.prisma.tenant.findMany({
+      where: {
+        slug: {
+          in: [
+            ...new Set(DIAL_DIFFERENCE_FEED_SOURCES.map((f) => f.tenantSlug)),
+          ],
+        },
+        ...(scope.tenantId ? { id: scope.tenantId } : {}),
+      },
+      select: { id: true, slug: true },
+    });
+    if (!tenants.length) return [];
+    const bySlug = new Map(tenants.map((t) => [t.slug, t.id]));
+    let feeds = DIAL_DIFFERENCE_FEED_SOURCES.filter((f) =>
+      bySlug.has(f.tenantSlug),
+    );
+    if (scope.locationId) {
+      const loc = await this.prisma.location.findFirst({
+        where: { id: scope.locationId, ...this.where(scope, false) },
+        select: { slug: true, tenantId: true },
+      });
+      feeds = feeds.filter(
+        (f) =>
+          loc?.slug === f.locationSlug &&
+          bySlug.get(f.tenantSlug) === loc.tenantId,
+      );
+    }
+    if (!feeds.length) return [];
+    const base = {
+      tenantId: { in: tenants.map((t) => t.id) },
+      feedSourceKey: { in: feeds.map((f) => f.feedSourceKey) },
+    };
+    const [ok, any] = await Promise.all([
+      this.prisma.inventoryImportRun.groupBy({
+        by: ['tenantId', 'feedSourceKey'],
+        where: { ...base, status: 'SUCCEEDED' },
+        _max: { completedAt: true },
+      }),
+      this.prisma.inventoryImportRun.groupBy({
+        by: ['tenantId', 'feedSourceKey'],
+        where: base,
+        _max: { startedAt: true },
+      }),
+    ]);
+    const k = (tenantId: string, key: string | null) => `${tenantId}|${key}`;
+    const okAt = new Map(
+      ok.map((r) => [k(r.tenantId, r.feedSourceKey), r._max.completedAt]),
+    );
+    const anyAt = new Map(
+      any.map((r) => [k(r.tenantId, r.feedSourceKey), r._max.startedAt]),
+    );
+    const ingestHere = process.env.AMQUR_VAUTO_SFTP_ENABLED === 'true';
+    const out: FeedHealth[] = [];
+    for (const f of feeds) {
+      const tenantId = bySlug.get(f.tenantSlug)!;
+      const lastSuccessAt = okAt.get(k(tenantId, f.feedSourceKey)) ?? null;
+      const lastRunAt = anyAt.get(k(tenantId, f.feedSourceKey)) ?? null;
+      const expected = ingestHere || lastRunAt !== null;
+      out.push({
+        feedSourceKey: f.feedSourceKey,
+        tenantId,
+        tenantSlug: f.tenantSlug,
+        lastSuccessAt,
+        lastSuccessAgeMinutes: ageMin(lastSuccessAt, now),
+        lastRunAt,
+        stale:
+          expected &&
+          (!lastSuccessAt ||
+            now.getTime() - lastSuccessAt.getTime() > cfg.feedStaleMs),
+      });
+    }
+    return out;
+  }
+
+  private feedConditions(
+    feeds: FeedHealth[],
+    cfg: WatchdogConfig,
+  ): OpsCondition[] {
+    return feeds
+      .filter((f) => f.stale)
+      .map((f) => ({
+        code: 'inventory.feed_stale',
+        severity: 'critical' as const,
+        tenantId: f.tenantId,
+        tenantSlug: f.tenantSlug,
+        subject: f.feedSourceKey,
+        summary:
+          'An inventory feed has not imported successfully within the expected time.',
+        context: {
+          feedSourceKey: f.feedSourceKey,
+          thresholdHours: cfg.feedStaleMs / HOUR,
+          lastSuccessAgeMinutes: f.lastSuccessAgeMinutes,
+          everSucceeded: f.lastSuccessAt !== null,
+        },
+      }));
+  }
+
+  /** Spend counters and circuit breakers live in the shared cache, so the worker can see them. */
+  private async llmConditions(scope: WatchdogScope): Promise<OpsCondition[]> {
+    const out: OpsCondition[] = [];
+    const s = await this.llm.status();
+    if (s.budgetExhausted || s.spend.groupCapExhausted)
+      out.push({
+        code: 'llm.budget_exhausted',
+        severity: 'critical',
+        tenantId: null,
+        tenantSlug: null,
+        subject: null,
+        summary:
+          'The daily AI model budget is used up. Customers get scripted replies until it resets.',
+        context: {
+          tokensUsedToday: s.tokensUsedToday,
+          dailyTokenBudget: s.dailyTokenBudget,
+          dollarCapExhausted: s.spend.groupCapExhausted,
+        },
+      });
+    for (const p of s.providers)
+      if (p.configured && p.circuitOpen)
+        out.push({
+          code: 'llm.circuit_open',
+          severity: 'warning',
+          tenantId: null,
+          tenantSlug: null,
+          subject: p.provider,
+          summary:
+            'An AI model provider is failing and its circuit breaker is open.',
+          context: { provider: p.provider, failures: p.failures },
+        });
+    if (s.spend.tenantDailyCapUsd !== null) {
+      const tenants = await this.prisma.tenant.findMany({
+        where: scope.tenantId ? { id: scope.tenantId } : {},
+        select: { id: true, slug: true },
+        take: 200,
+      });
+      for (const t of tenants) {
+        const spend = await this.llm.tenantSpendToday(t.id);
+        if (spend.capExhausted)
+          out.push({
+            code: 'llm.budget_exhausted',
+            severity: 'critical',
+            tenantId: t.id,
+            tenantSlug: t.slug,
+            subject: null,
+            summary:
+              "This store's daily AI model budget is used up. Customers get scripted replies until it resets.",
+            context: {
+              microUsdUsedToday: spend.microUsdUsedToday,
+              capMicroUsd: spend.capMicroUsd,
+            },
+          });
+      }
+    }
+    return out;
+  }
+
+  async heartbeat(
+    now: Date = new Date(),
+    cfg: WatchdogConfig = readWatchdogConfig(),
+  ): Promise<{
+    lastBeatAt: Date | null;
+    ageSeconds: number | null;
+    stale: boolean;
+    role: string | null;
+  }> {
+    const row = await this.state.get(WORKER_HEARTBEAT_KEY);
+    if (!row)
+      return {
+        lastBeatAt: null,
+        ageSeconds: null,
+        // No beat has ever been written: only call it stale once this process has been up
+        // longer than the threshold, so a fresh deployment does not page on boot.
+        stale: process.uptime() * 1000 > cfg.heartbeatStaleMs,
+        role: null,
+      };
+    const age = Math.max(0, now.getTime() - row.at.getTime());
+    return {
+      lastBeatAt: row.at,
+      ageSeconds: Math.round(age / 1000),
+      stale: age > cfg.heartbeatStaleMs,
+      role: typeof row.value.role === 'string' ? row.value.role : null,
+    };
+  }
+
+  private async heartbeatCondition(
+    now: Date,
+    cfg: WatchdogConfig,
+  ): Promise<OpsCondition | null> {
+    const h = await this.heartbeat(now, cfg);
+    if (!h.stale) return null;
+    return {
+      code: 'worker.heartbeat_stale',
+      severity: 'critical',
+      tenantId: null,
+      tenantSlug: null,
+      subject: null,
+      summary:
+        'The background worker has stopped reporting. Lead delivery, imports and alerts may be paused.',
+      context: {
+        thresholdMinutes: cfg.heartbeatStaleMs / MIN,
+        ageMinutes:
+          h.ageSeconds === null ? null : Math.round(h.ageSeconds / 60),
+      },
+    };
+  }
+}

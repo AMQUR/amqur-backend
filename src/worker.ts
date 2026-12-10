@@ -15,8 +15,10 @@ import { Logger } from '@nestjs/common';
 import { OutboxProcessorService } from './integrations/core/outbox-processor.service';
 import { MetaLeadsInboxProcessor } from './integrations/meta/meta-leads-inbox.processor';
 import { CrmWfEngineService } from './crm-workforce/engine.service';
+import { CrmWfActionService } from './crm-workforce/action.service';
 import { CrmWfReportSchedulerService } from './crm-workforce/report-scheduler.service';
 import { VAutoSftpSchedulerService } from './inventory-sync/vauto-sftp-scheduler.service';
+import { OpsWatchdogService } from './operations/ops-watchdog.service';
 
 async function bootstrap() {
   process.env.PROCESS_ROLE = process.env.PROCESS_ROLE || 'worker';
@@ -45,6 +47,13 @@ async function bootstrap() {
   logger.log(
     `Worker started; liveness on :${port}; outbox poll ${intervalMs}ms`,
   );
+
+  // Liveness beat for the staff System status view: written at boot so a restart shows up at
+  // once, then refreshed by the ops watchdog's own 5-minute tick (registered with the module).
+  await app
+    .get(OpsWatchdogService)
+    .beat()
+    .catch(() => logger.warn('Worker heartbeat could not be written'));
 
   const tick = async () => {
     try {
@@ -76,6 +85,8 @@ async function bootstrap() {
   const crmWfTick = async () => {
     try {
       await app.get(CrmWfEngineService).tick();
+      // Actions a crashed process left mid-send become UNCERTAIN for reconcile (no resend).
+      await app.get(CrmWfActionService).sweepStuckExecuting();
     } catch (err: unknown) {
       logger.error(
         `CRM Workforce tick failed: ${err instanceof Error ? err.message : 'unknown'}`,
