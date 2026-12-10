@@ -45,7 +45,11 @@ import {
 import { EscalationsService } from '../escalations/escalations.service';
 import { handoffReceiver } from '../escalations/handoff-receiver';
 import {
+  isCustomerSellable,
+  isListedUnit,
+  listedLine,
   listedWording,
+  rewriteStockWords,
   vautoListingOnly,
 } from '../integrations/vauto/customer-inventory-policy';
 import { LeadsService } from '../leads/leads.service';
@@ -1385,6 +1389,21 @@ export class ChatOrchestrator {
     return this.finishConversation(t, res.text, res.model, started);
   }
 
+  /**
+   * Listed units are never called in stock or available, whichever lane wrote the text. Cards
+   * carrying a listed unit always get the "store confirms availability" line; a follow-up
+   * about the selected listed vehicle (no cards) gets it only when a stock word was rewritten.
+   */
+  private applyListedWording(t: Turn, reply: string): string {
+    if (!vautoListingOnly()) return reply;
+    const lang = t.lang === 'es' ? 'es' : 'en';
+    if (t.vehicles?.some((v) => v.status === 'PENDING_RECONCILIATION'))
+      return listedWording(reply, lang);
+    if (t.st.selectedStatus !== 'PENDING_RECONCILIATION') return reply;
+    const out = rewriteStockWords(reply);
+    return out === reply ? reply : listedWording(out, lang);
+  }
+
   private readonly tenantSlugs = new Map<string, string | null>();
 
   /**
@@ -1924,6 +1943,8 @@ export class ChatOrchestrator {
       )
     )
       reply = `${reply}\n\n${tr(t.lang, '(Simulated demo inventory, not live stock.)', '(Inventario simulado de demostración, no existencias reales.)')}`;
+    // Same rule as the tool lane: listed units are never called in stock or available.
+    reply = this.applyListedWording(t, reply);
     st.turnCount += 1;
     st.lastReplySig = signature(reply);
     st.fallbacks = 0;
@@ -3449,8 +3470,7 @@ export class ChatOrchestrator {
       t.s.externalKey,
     );
     await this.attachVehicleEvidence(t, [v]);
-    const sellable = v.status === 'AVAILABLE' || v.status === 'IN_TRANSIT';
-    if (!sellable) {
+    if (!isCustomerSellable(v)) {
       t.answers.push(
         tr(
           t.lang,
@@ -3527,9 +3547,29 @@ export class ChatOrchestrator {
           ),
         );
       }
-      const next = this.salesNextStep(t);
+      // A listed unit has no published price to estimate on: say what "listed" means and
+      // offer the visit instead of a payment estimate.
+      const unpriced = isListedUnit(v) && !v.price;
+      if (unpriced) t.answers.push(await this.listedNote(t, v));
+      const next = unpriced
+        ? tr(
+            t.lang,
+            'Would you like to request a time to see it?',
+            '¿Quiere pedir una hora para verlo?',
+          )
+        : this.salesNextStep(t);
       if (next) this.ask(t, 'none', next, 8);
     }
+  }
+
+  /** "It's listed in <store>'s current inventory as of <export time> — please confirm with the store." */
+  private async listedNote(t: Turn, v: InventoryVehicle): Promise<string> {
+    const store = await this.rooftop(t);
+    return listedLine(t.lang === 'es' ? 'es' : 'en', {
+      store: v.rooftopName || store.name,
+      asOf: v.lastSeenAt,
+      timezone: store.timezone,
+    });
   }
 
   private mergeCriteria(t: Turn) {
@@ -4052,7 +4092,19 @@ export class ChatOrchestrator {
       );
       return;
     }
-    if (!v.price || !(v.status === 'AVAILABLE' || v.status === 'IN_TRANSIT')) {
+    if (!v.price && isListedUnit(v)) {
+      // Listed units carry no published price; the conversation lane can still run the
+      // arithmetic on numbers the customer brings.
+      t.answers.push(
+        tr(
+          t.lang,
+          `The store hasn’t published a price for the ${vehicleLabel(v)}, so I can’t estimate a payment on it. If you have a price, rate and term in mind, I can run those numbers.`,
+          `La agencia no ha publicado un precio para el ${vehicleLabel(v)}, así que no puedo estimar un pago. Si tiene un precio, tasa y plazo en mente, puedo calcular con esos números.`,
+        ),
+      );
+      return;
+    }
+    if (!v.price || !isCustomerSellable(v)) {
       t.answers.push(
         tr(
           t.lang,
@@ -4297,7 +4349,7 @@ export class ChatOrchestrator {
   /** Same assumptions across the vehicles being compared — consistent, deterministic. */
   private async handleMultiPayment(t: Turn, vins: string[]) {
     const vs = (await this.inventory.getVehiclesByVin(t.tenantId, vins)).filter(
-      (v) => v.price && (v.status === 'AVAILABLE' || v.status === 'IN_TRANSIT'),
+      (v) => v.price && isCustomerSellable(v),
     );
     if (!vs.length) return;
     t.toolCount += 1;
@@ -4674,7 +4726,7 @@ export class ChatOrchestrator {
       );
       return;
     }
-    if (!(v.status === 'AVAILABLE' || v.status === 'IN_TRANSIT')) {
+    if (!isCustomerSellable(v)) {
       t.answers.push(
         tr(
           t.lang,
@@ -5341,7 +5393,7 @@ export class ChatOrchestrator {
         st.selectedVin,
       );
       st.selectedStatus = v?.status ?? st.selectedStatus;
-      if (!v || (v.status !== 'AVAILABLE' && v.status !== 'IN_TRANSIT')) {
+      if (!v || !isCustomerSellable(v)) {
         t.answers.push(
           tr(
             t.lang,
@@ -5350,6 +5402,10 @@ export class ChatOrchestrator {
           ),
         );
         return;
+      }
+      if (isListedUnit(v) && !t.handled.has('LISTED_NOTE')) {
+        t.handled.add('LISTED_NOTE');
+        t.answers.push(await this.listedNote(t, v));
       }
       if (v.status === 'IN_TRANSIT') {
         if (!t.handled.has('IN_TRANSIT_NOTE')) {
@@ -5586,6 +5642,11 @@ export class ChatOrchestrator {
           st.selectedVin &&
           st.selectedStatus === 'IN_TRANSIT'
             ? `Vehicle ${st.selectedVin}${st.selectedStock ? ` (stock ${st.selectedStock})` : ''} is IN TRANSIT — confirm arrival before any test drive`
+            : null,
+          type !== 'SERVICE' &&
+          st.selectedVin &&
+          st.selectedStatus === 'PENDING_RECONCILIATION'
+            ? `Vehicle ${st.selectedVin}${st.selectedStock ? ` (stock ${st.selectedStock})` : ''} is LISTED in the inventory export, availability not confirmed — confirm it is on site before the visit`
             : null,
           t.u.entities.looseTime
             ? `Customer said "${t.u.entities.looseTime.replace('_', ' ')}" — confirm exact time`
@@ -6351,17 +6412,23 @@ export class ChatOrchestrator {
               `The ${lbl} isn’t on the lot yet — it’s marked in transit. I don’t have a verified arrival date, so I won’t guess one.`,
               `El ${lbl} aún no está en el lote — aparece en tránsito. No tengo una fecha de llegada verificada, así que no voy a adivinar.`,
             )
-          : v.status === 'AVAILABLE'
+          : isListedUnit(v)
             ? tr(
                 t.lang,
-                `It’s showing as in stock, but the listing doesn’t include the date it arrived, so I can’t say how long it’s been here — the sales team can tell you.`,
-                `Aparece en inventario, pero el anuncio no incluye la fecha en que llegó, así que no puedo decir cuánto tiempo lleva — el equipo de ventas se lo dice.`,
+                `It’s listed in the store’s current inventory, but the listing doesn’t include the date it arrived, so I can’t say how long it’s been here — the sales team can tell you.`,
+                `Aparece en el inventario actual de la agencia, pero el anuncio no incluye la fecha en que llegó, así que no puedo decir cuánto tiempo lleva — el equipo de ventas se lo dice.`,
               )
-            : tr(
-                t.lang,
-                `The ${lbl} isn’t showing as available right now.`,
-                `El ${lbl} no aparece disponible en este momento.`,
-              ),
+            : v.status === 'AVAILABLE'
+              ? tr(
+                  t.lang,
+                  `It’s showing as in stock, but the listing doesn’t include the date it arrived, so I can’t say how long it’s been here — the sales team can tell you.`,
+                  `Aparece en inventario, pero el anuncio no incluye la fecha en que llegó, así que no puedo decir cuánto tiempo lleva — el equipo de ventas se lo dice.`,
+                )
+              : tr(
+                  t.lang,
+                  `The ${lbl} isn’t showing as available right now.`,
+                  `El ${lbl} no aparece disponible en este momento.`,
+                ),
       );
       this.ask(
         t,
@@ -6438,23 +6505,25 @@ export class ChatOrchestrator {
       bits.push(tr(t.lang, `It's ${v.color}.`, `Es color ${v.color}.`));
     if (/engine|trim/.test(m) && (v.trim || v.engine))
       bits.push(`${v.trim ?? ''} ${v.engine ?? ''}`.trim() + '.');
-    if (/available|sold|still/.test(m)) {
+    if (/available|sold|still|disponible|vendid|sigue|todav[ií]a/.test(m)) {
       const ev = t.evidence.find(
         (e) =>
           e.field === 'inventory_availability' && e.sourceRecordId === v.vin,
       );
       bits.push(
-        ev?.verified
-          ? tr(
-              t.lang,
-              "It's showing as available in the dealership's current inventory.",
-              'Aparece disponible en el inventario actual de la agencia.',
-            )
-          : tr(
-              t.lang,
-              "I can't confirm it's still available — the team will double-check.",
-              'No puedo confirmar que siga disponible — el equipo lo verificará.',
-            ),
+        isListedUnit(v)
+          ? await this.listedNote(t, v)
+          : ev?.verified
+            ? tr(
+                t.lang,
+                "It's showing as available in the dealership's current inventory.",
+                'Aparece disponible en el inventario actual de la agencia.',
+              )
+            : tr(
+                t.lang,
+                "I can't confirm it's still available — the team will double-check.",
+                'No puedo confirmar que siga disponible — el equipo lo verificará.',
+              ),
       );
     }
     const answered = bits.filter(Boolean);
@@ -7325,7 +7394,7 @@ export class ChatOrchestrator {
       v.stock || v.simulated
         ? ` (${[v.stock ? `stock ${v.stock}` : null, v.simulated ? tr(t.lang, 'demo vehicle', 'vehículo de demostración') : null].filter(Boolean).join(', ')})`
         : '';
-    if (v.status !== 'AVAILABLE' && v.status !== 'IN_TRANSIT') {
+    if (!isCustomerSellable(v)) {
       t.answers.push(
         tr(
           t.lang,
@@ -7343,11 +7412,17 @@ export class ChatOrchestrator {
             `We can get the process started on the ${label}${stockNote}${demo}. It’s marked in transit, so the sales team needs to confirm when it arrives before anyone can drive it or take it home.`,
             `Podemos empezar el proceso del ${label}${stockNote}${demo}. Aparece en tránsito, así que el equipo de ventas tiene que confirmar cuándo llega antes de manejarlo o llevárselo.`,
           )
-        : tr(
-            t.lang,
-            `Let’s get it started on the ${label}${stockNote}${demo}. It shows as in stock — the sales team will confirm it and walk you through the paperwork.`,
-            `Empecemos con el ${label}${stockNote}${demo}. Aparece en inventario — el equipo de ventas lo confirma y le guía con los papeles.`,
-          ),
+        : isListedUnit(v)
+          ? tr(
+              t.lang,
+              `Let’s get it started on the ${label}${stockNote}${demo}. It’s listed in the store’s current inventory — the sales team will confirm it’s there and walk you through the paperwork.`,
+              `Empecemos con el ${label}${stockNote}${demo}. Aparece en el inventario actual de la agencia — el equipo de ventas confirma que esté ahí y le guía con los papeles.`,
+            )
+          : tr(
+              t.lang,
+              `Let’s get it started on the ${label}${stockNote}${demo}. It shows as in stock — the sales team will confirm it and walk you through the paperwork.`,
+              `Empecemos con el ${label}${stockNote}${demo}. Aparece en inventario — el equipo de ventas lo confirma y le guía con los papeles.`,
+            ),
     );
     this.signal(t, 'purchase_ready');
     if (
@@ -9593,11 +9668,8 @@ export class ChatOrchestrator {
     }
     // Listed vAuto units (no availability field from the vendor) are never called in stock or
     // available, whichever lane wrote the text; the store confirms availability.
-    if (
-      vautoListingOnly() &&
-      t.vehicles?.some((v) => v.status === 'PENDING_RECONCILIATION')
-    ) {
-      const listed = listedWording(reply, t.lang === 'es' ? 'es' : 'en');
+    {
+      const listed = this.applyListedWording(t, reply);
       if (listed !== reply) {
         reply = listed;
         segments = [reply];

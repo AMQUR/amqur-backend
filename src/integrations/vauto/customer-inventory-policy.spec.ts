@@ -1,6 +1,9 @@
 import {
   customerInventoryFreshness,
   customerStatusClause,
+  isCustomerSellable,
+  isListedUnit,
+  listedLine,
   listedWording,
   vautoListedMode,
   vautoListingOnly,
@@ -82,5 +85,120 @@ describe('vAuto listed mode', () => {
     expect(claimsStock('Financing options are explained on the site.')).toBe(
       false,
     );
+  });
+});
+
+describe('isCustomerSellable / isListedUnit', () => {
+  const saved = { ...process.env };
+  afterEach(() => {
+    process.env = { ...saved };
+  });
+  const listed = {
+    status: 'PENDING_RECONCILIATION',
+    source: 'vauto_sftp:store-a',
+    freshnessState: 'FRESH' as const,
+  };
+  const on = () => {
+    process.env.AMQUR_VAUTO_PUBLISH_LISTED = 'true';
+    process.env.AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES = '1500';
+    delete process.env.AMQUR_VAUTO_PUBLISH_AVAILABILITY;
+  };
+
+  it('a fresh vAuto PENDING_RECONCILIATION unit is sellable only in listed mode', () => {
+    on();
+    expect(isListedUnit(listed)).toBe(true);
+    expect(isCustomerSellable(listed)).toBe(true);
+    delete process.env.AMQUR_VAUTO_PUBLISH_LISTED;
+    expect(isListedUnit(listed)).toBe(false);
+    expect(isCustomerSellable(listed)).toBe(false);
+  });
+
+  it('stale, non-vAuto or other-status units are not listed units', () => {
+    on();
+    expect(isCustomerSellable({ ...listed, freshnessState: 'STALE' })).toBe(
+      false,
+    );
+    expect(
+      isCustomerSellable({ ...listed, freshnessState: 'UNAVAILABLE' }),
+    ).toBe(false);
+    expect(isCustomerSellable({ ...listed, source: 'dealer_feed' })).toBe(
+      false,
+    );
+    expect(isCustomerSellable({ ...listed, source: null })).toBe(false);
+    expect(isCustomerSellable({ ...listed, status: 'SOLD' })).toBe(false);
+  });
+
+  it('AVAILABLE and IN_TRANSIT stay sellable in every mode', () => {
+    delete process.env.AMQUR_VAUTO_PUBLISH_LISTED;
+    expect(isCustomerSellable({ status: 'AVAILABLE' })).toBe(true);
+    expect(isCustomerSellable({ status: 'IN_TRANSIT' })).toBe(true);
+    expect(isListedUnit({ status: 'AVAILABLE' })).toBe(false);
+    expect(isCustomerSellable({ status: undefined })).toBe(false);
+  });
+});
+
+describe('listedLine', () => {
+  it('names the store and the export time, never "available" (EN/ES)', () => {
+    const asOf = '2026-12-09T15:30:00.000Z';
+    const en = listedLine('en', {
+      store: 'Store A',
+      asOf,
+      timezone: 'America/Chicago',
+    });
+    expect(en).toBe(
+      "It's listed in Store A's current inventory as of Dec 9, 9:30 AM CST — please confirm with the store.",
+    );
+    const es = listedLine('es', {
+      store: 'Store A',
+      asOf,
+      timezone: 'America/Chicago',
+    });
+    expect(es).toContain('Aparece en el inventario actual de Store A al ');
+    expect(es).toContain('confirme con la agencia');
+    for (const s of [en, es]) {
+      expect(s).not.toMatch(/\bavailable\b|\bdisponibles?\b|in stock/i);
+      expect(claimsStock(s)).toBe(false);
+    }
+  });
+
+  it('falls back without a store name or timestamp', () => {
+    expect(listedLine('en', {})).toBe(
+      "It's listed in the store's current inventory as of the latest inventory export — please confirm with the store.",
+    );
+    expect(listedLine('es', { asOf: 'not-a-date' })).toBe(
+      'Aparece en el inventario actual de la agencia al último corte de inventario — confirme con la agencia.',
+    );
+  });
+});
+
+describe('listedWording rewrites availability words (EN/ES parity)', () => {
+  it.each([
+    ['We have 5 Gladiators available.', 'en'],
+    ["It's showing as available in the dealership's current inventory.", 'en'],
+    ['The Gladiator is still available today.', 'en'],
+    ['Hay 5 disponibles hoy.', 'es'],
+    ['Aparece disponible en el inventario actual de la agencia.', 'es'],
+    ['Tenemos 3 en stock.', 'es'],
+    ['¿Le busco similares disponibles?', 'es'],
+  ] as const)('%s', (text, lang) => {
+    const out = listedWording(text, lang);
+    expect(out).not.toMatch(
+      /\bavailable\b|\bdisponibles?\b|\b(?:in|en) stock\b/i,
+    );
+    expect(out).toMatch(
+      /listed in (?:the dealership's )?current inventory|en el inventario actual/,
+    );
+    expect(claimsStock(out)).toBe(false);
+  });
+
+  it.each([
+    ["I'm available to help with anything else.", 'en'],
+    ['The store confirms availability.', 'en'],
+    ['Estoy disponible para ayudarle.', 'es'],
+    ['That isn’t available here right now.', 'en'],
+    ['Eso no está disponible aquí por ahora.', 'es'],
+    ['La agencia confirma la disponibilidad.', 'es'],
+  ] as const)('leaves non-vehicle wording alone: %s', (text, lang) => {
+    expect(listedWording(text, lang).startsWith(text)).toBe(true);
   });
 });
