@@ -169,17 +169,40 @@ const toNumber = (raw: string) => Number(raw.replace(/[$,\s%]/g, ''));
 function sourcedNumbers(sources: string[]): number[] {
   const out = new Set<number>();
   for (const src of sources) {
-    // "30k" is how customers write 30,000.
-    const text = src.replace(
-      /(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s?k\b/gi,
-      (_, n: string) => String(Number(n) * 1000),
-    );
+    const text = src
+      // "30k" is how customers write 30,000.
+      .replace(/(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s?k\b/gi, (_, n: string) =>
+        String(Number(n) * 1000),
+      )
+      // "5 years" is a 60-month term.
+      .replace(
+        /(?<![A-Za-z0-9.])(\d{1,2})\s*(?:years?|yrs?|años?)(?![\p{L}])/giu,
+        (m: string, n: string) => `${m} (${Number(n) * 12} months)`,
+      );
     for (const n of numbersIn(text)) {
       const v = toNumber(n);
       if (Number.isFinite(v)) out.add(v);
     }
   }
   return [...out].slice(0, 400);
+}
+
+/**
+ * True when every number in `text` (a tool's arguments) is one the sources carry. A tool run
+ * on numbers the model chose itself produces figures nobody gave, so its result is not a
+ * source. `constants` are plain arithmetic factors (12 months, 100 percent), never figures.
+ */
+export function numbersAllSourced(
+  text: string,
+  sources: string[],
+  constants: number[] = [],
+): boolean {
+  const known = [...sourcedNumbers(sources), ...constants, 0];
+  return numbersIn(text)
+    .map(toNumber)
+    .every(
+      (n) => Number.isFinite(n) && known.some((k) => Math.abs(k - n) < 1e-6),
+    );
 }
 
 /** True when the reply states a payment, rate or price figure found in none of the sources. */
@@ -237,7 +260,15 @@ const BARE_AVAILABLE =
 const NOT_A_VEHICLE =
   /\b(?:financ\w*|loans?|leas\w*|appointments?|times?|slots?|hours|offers?|incentives?|rebates?|team|staff|advis[eo]rs?|citas?|horarios?|ofertas?|incentivos?|equipo|asesor(?:es)?)(?:\s+(?:options?|plans?|programs?|terms))?\s*$/i;
 const STOCK_NEGATION =
-  /\b(?:not|no|never|isn't|isn’t|aren't|aren’t|can't|can’t|cannot|don't|don’t|won't|won’t|unable|confirm\w*|verif\w*|sin|nunca|tampoco)\b/i;
+  /\b(?:not|no|never|isn't|isn’t|aren't|aren’t|can't|can’t|cannot|don't|don’t|won't|won’t|unable|sin|nunca|tampoco)\b/i;
+/**
+ * Caveats that hand the confirmation to the store ("the store confirms", "please confirm
+ * with", "to confirm", "el equipo confirma si", "confirme con la tienda", "por confirmar").
+ * A past or affirmative confirm/verify ("we confirmed it is available", "verificado") is a
+ * claim, never a caveat.
+ */
+const STOCK_DEFERRAL =
+  /\b(?:(?:store|dealership|dealer|team|staff|advis[eo]r|they)\s+(?:confirms|verifies)|(?:can|could|will|would|must|should|to|please|needs? to|ha(?:s|ve) to)\s+(?:confirm|verify|double-check)|confirm with|verify with|(?:equipo|agencia|tienda|concesionario|asesor)\s+(?:l[oae]s?\s+)?(?:confirma|verifica)\b|(?:puede|pueden|podrá|debe|deben|tiene que|para|por|a)\s+(?:confirmar|verificar)(?:l[oae]s?)?|(?:confirme|verifique)\s+con)\b/i;
 
 export const STOCK_CLAIM_REASON =
   'said a listed vehicle is in stock or available; say it is listed in the current inventory and that the store confirms availability';
@@ -253,7 +284,8 @@ export function claimsStock(text: string): boolean {
       NOT_A_VEHICLE.test(bare.slice(0, m.index))
     )
       continue;
-    if (!STOCK_NEGATION.test(bare.slice(0, m.index + m[0].length))) return true;
+    const upTo = bare.slice(0, m.index + m[0].length);
+    if (!STOCK_NEGATION.test(upTo) && !STOCK_DEFERRAL.test(upTo)) return true;
   }
   return false;
 }

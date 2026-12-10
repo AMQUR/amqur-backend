@@ -1,4 +1,8 @@
-import { checkConversationReply, claimsStock } from './reply-guard';
+import {
+  checkConversationReply,
+  claimsStock,
+  numbersAllSourced,
+} from './reply-guard';
 
 /**
  * EN/ES parity for the conversation-lane guard. Every rule is exercised in both languages,
@@ -20,11 +24,29 @@ describe('stock claims under listed mode', () => {
     ['es', 'Tenemos 3 Gladiator en stock.'],
     ['es', 'Hay 2 en existencia.'],
     ['es', 'El Gladiator está disponible.'],
+    // An affirmative confirm/verify is a claim, not a caveat.
+    ['en', 'Confirmed — it is available.'],
+    ['en', "I verified it's in stock."],
+    ['en', 'Confirmed: 3 are available today.'],
+    ['en', 'The store confirmed the Gladiator is available.'],
+    ['es', 'Verificado: disponible hoy.'],
+    ['es', 'Confirmado: está disponible.'],
+    ['es', 'Verificado en sistema: 2 en existencia.'],
+    ['es', 'La agencia confirmó que hay 3 disponibles.'],
   ])('%s rejects: %s', (_lang, reply) => {
     expect(claimsStock(reply)).toBe(true);
     rejected(reply, { listingOnly: true });
     // Only enforced where listed units are in play.
     accepted(reply, { listingOnly: false });
+  });
+
+  it.each([
+    ['en', 'We confirmed it is available.'],
+    ['es', 'Ya confirmé que está en existencia.'],
+  ])('%s rejects a first-person confirmation in any mode: %s', (_l, reply) => {
+    expect(claimsStock(reply)).toBe(true);
+    rejected(reply, { listingOnly: true });
+    rejected(reply, { listingOnly: false });
   });
 
   it.each([
@@ -42,6 +64,12 @@ describe('stock claims under listed mode', () => {
       'Hay 5 Gladiator en el inventario actual; el equipo confirma si están disponibles.',
     ],
     ['es', 'El equipo confirma si están disponibles.'],
+    ['en', 'The store can confirm whether it is available.'],
+    ['en', 'Please confirm with the store that it is still available.'],
+    ['en', 'Call ahead to confirm it is in stock.'],
+    ['es', 'Confirme con la tienda si sigue disponible.'],
+    ['es', 'Disponibilidad por confirmar: aparece disponible en el listado.'],
+    ['es', 'La agencia puede verificar si está en existencia.'],
     ['es', 'No puedo decirle que esté en existencia; la agencia lo verifica.'],
     ['es', 'Esa versión no está disponible en esta agencia.'],
     ['es', 'Estoy disponible para ayudarle con otra pregunta.'],
@@ -183,8 +211,42 @@ describe('finance figures nobody supplied', () => {
     ],
   ] as const)('%s accepts: %s', (_lang, reply, opts) => accepted(reply, opts));
 
+  it('a reply that repeats an earlier assistant figure is not thereby sourced', () => {
+    // Callers pass only customer rows, server context and trusted tool results.
+    rejected('As before, about $593 a month.', asked);
+  });
+
   it('still rejects a monthly figure that differs from the tool result', () => {
     rejected('The payment is about $499 a month.', own);
     rejected('El pago sería de unos $499 al mes.', own);
+  });
+});
+
+describe('numbersAllSourced (tool arguments)', () => {
+  const said = ['price 30k at 6.9% for 5 years with 3000 down'];
+  it('accepts arguments the customer gave, in their shorthand', () => {
+    expect(
+      numbersAllSourced(
+        '{"price":30000,"annualRatePercent":6.9,"termMonths":60,"downPayment":3000,"fees":0}',
+        said,
+      ),
+    ).toBe(true);
+  });
+  it('rejects an argument the model chose', () => {
+    expect(
+      numbersAllSourced(
+        '{"price":30000,"annualRatePercent":3.9,"termMonths":60}',
+        said,
+      ),
+    ).toBe(false);
+    expect(numbersAllSourced('{"price":24000}', ['¿cuánto pagaría?'])).toBe(
+      false,
+    );
+  });
+  it('allows listed constants only when asked to', () => {
+    expect(numbersAllSourced('30000 * 6.9 / 100 / 12', said)).toBe(false);
+    expect(numbersAllSourced('30000 * 6.9 / 100 / 12', said, [12, 100])).toBe(
+      true,
+    );
   });
 });

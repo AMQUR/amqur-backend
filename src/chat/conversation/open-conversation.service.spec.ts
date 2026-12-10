@@ -219,6 +219,42 @@ describe('OpenConversationService', () => {
         'neither the customer nor a tool gave',
       );
 
+      // The model chose the inputs itself: running the tool does not launder them.
+      const laundered = make({ replies: [] });
+      const viaTool = async (p: LlmGenerateParams) => {
+        laundered.calls.push(p);
+        await p.localTools
+          ?.find((x) => x.name === 'loan_payment')
+          ?.run({ price: 24000, annualRatePercent: 3.9, termMonths: 60 });
+        return {
+          ok: true as const,
+          attempts: 1,
+          result: {
+            text:
+              lang === 'es'
+                ? 'Con $24,000 al 3.9% de interés a 60 meses, serían unos $441 al mes.'
+                : 'On $24,000 at 3.9% APR for 60 months, that is about $441 a month.',
+            provider: 'anthropic',
+            model: 'm',
+            latencyMs: 1,
+            toolsUsed: ['loan_payment'],
+          },
+        };
+      };
+      laundered.router.route.mockImplementation(viaTool as never);
+      expect(
+        await laundered.svc.answer({
+          ...base,
+          lang,
+          transcript: [
+            // An earlier assistant row is not the customer's number either.
+            { role: 'USER', content: ask },
+            { role: 'ASSISTANT', content: 'Maybe $24,000 at 3.9%?' },
+            { role: 'USER', content: ask },
+          ],
+        }),
+      ).toEqual({ ok: false, reason: 'guard_rejected' });
+
       // The model ran loan_payment on the customer's numbers: its result is a source.
       const good = make({
         replies: [{ text: grounded, toolsUsed: ['loan_payment'] }],

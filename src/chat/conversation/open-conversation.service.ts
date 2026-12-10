@@ -10,7 +10,7 @@ import {
 } from '../../common/security/sensitive-data';
 import { isProductionTier } from '../../config/deployment-tier';
 import { evaluateExpression, formatNumber, loanPayment } from './calculator';
-import { checkConversationReply } from './reply-guard';
+import { checkConversationReply, numbersAllSourced } from './reply-guard';
 import { handoffReceiver } from '../../escalations/handoff-receiver';
 import { vautoListingOnly } from '../../integrations/vauto/customer-inventory-policy';
 
@@ -782,10 +782,15 @@ export class OpenConversationService {
     const listingOnly =
       vautoListingOnly() &&
       (input.extraTools ?? []).some((x) => x.name === 'search_inventory');
-    // Where a payment, rate or price figure may come from: what was said in this chat, the
-    // server-built context, and what the tools were given and returned this turn.
+    // Where a payment, rate or price figure may come from: what the CUSTOMER typed, the
+    // server-built context, and tool results. A calculator result counts only when every
+    // number the model fed it is itself sourced: running loan_payment on a price or rate the
+    // model picked does not turn that figure into the customer's. Earlier assistant rows are
+    // not a source either.
     const figureSources: string[] = [
-      ...input.transcript.map((m) => m.content),
+      ...input.transcript
+        .filter((m) => m.role === 'USER')
+        .map((m) => m.content),
       context,
     ];
     const localTools = [...this.tools(), ...(input.extraTools ?? [])].map(
@@ -793,7 +798,21 @@ export class OpenConversationService {
         ...tool,
         run: async (args) => {
           const out = await tool.run(args);
-          figureSources.push(JSON.stringify(args), out);
+          const computed =
+            tool.name === 'loan_payment' || tool.name === 'calculate';
+          if (
+            !computed ||
+            numbersAllSourced(
+              JSON.stringify(args),
+              figureSources,
+              tool.name === 'calculate' ? [1, 12, 100] : [],
+            )
+          )
+            figureSources.push(out);
+          else
+            this.metrics.increment(
+              'chat.open_conversation.unsourced_tool_input',
+            );
           return out;
         },
       }),
