@@ -74,11 +74,20 @@ export class AnthropicLlmProvider implements LlmProvider {
     try {
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
         let msg: Anthropic.Message;
+        // The last round must end in an answer: the tools stay defined (earlier turns use
+        // them) but the model may not call one.
+        const request = {
+          ...base,
+          messages,
+          ...(tools && round === MAX_TOOL_ROUNDS
+            ? { tool_choice: { type: 'none' as const } }
+            : {}),
+        };
         if (params.onTextDelta) {
-          const stream = this.client.messages.stream(
-            { ...base, messages },
-            { signal: controller.signal, maxRetries: 0 },
-          );
+          const stream = this.client.messages.stream(request, {
+            signal: controller.signal,
+            maxRetries: 0,
+          });
           stream.on('text', (delta) => {
             try {
               params.onTextDelta?.(delta);
@@ -88,10 +97,10 @@ export class AnthropicLlmProvider implements LlmProvider {
           });
           msg = await stream.finalMessage();
         } else {
-          msg = await this.client.messages.create(
-            { ...base, messages },
-            { signal: controller.signal, maxRetries: 0 },
-          );
+          msg = await this.client.messages.create(request, {
+            signal: controller.signal,
+            maxRetries: 0,
+          });
         }
         inputTokens += msg.usage?.input_tokens ?? 0;
         outputTokens += msg.usage?.output_tokens ?? 0;

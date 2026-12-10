@@ -428,6 +428,35 @@ describe('OpenConversationService', () => {
     ).toEqual({ ok: false, reason: 'provider_error' });
   });
 
+  it('makes at most two attempts, inside one 60-second budget', async () => {
+    const { svc, calls, router } = make({ replies: [null, null, null, null] });
+    expect(
+      await svc.answer({
+        ...base,
+        transcript: [{ role: 'USER', content: 'x' }],
+      }),
+    ).toEqual({ ok: false, reason: 'provider_error' });
+    expect(router.route).toHaveBeenCalledTimes(2);
+    for (const c of calls) expect(c.timeoutMs).toBeLessThanOrEqual(60_000);
+    expect(calls[1].timeoutMs).toBeLessThan(calls[0].timeoutMs ?? 0);
+  });
+
+  it('does not retry a reply that was cut off at the token limit', async () => {
+    const { svc, router } = make({ replies: [] });
+    router.route.mockImplementation(async () => ({
+      ok: false,
+      reason: 'truncated',
+      attempts: 1,
+    }));
+    expect(
+      await svc.answer({
+        ...base,
+        transcript: [{ role: 'USER', content: 'x' }],
+      }),
+    ).toEqual({ ok: false, reason: 'truncated' });
+    expect(router.route).toHaveBeenCalledTimes(1);
+  });
+
   it('buildMessages keeps the newest turns, starts on a user turn and redacts card numbers', () => {
     const rows = [
       { role: 'ASSISTANT', content: 'Hello' },

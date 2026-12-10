@@ -22,6 +22,8 @@ export type LlmFailureReason =
   | 'empty_completion'
   | 'budget_exhausted'
   | 'spend_cap_exhausted'
+  /** The reply hit the output-token limit: metered, never returned as an answer. */
+  | 'truncated'
   | 'spend_cap_unpriced'
   | 'spend_store_unavailable'
   | 'rate_limited';
@@ -48,7 +50,8 @@ const BREAKER_TTL_S = 120;
  * Spend and load controls (optional env):
  *  - LLM_DAILY_TOKEN_BUDGET   hard daily cap on input+output tokens across replicas (Redis);
  *                             defaults to 2,000,000 so spend is never unbounded
- *  - LLM_MAX_CONCURRENCY      in-process concurrent provider calls (excess → deterministic)
+ *  - LLM_MAX_CONCURRENCY      in-process concurrent provider calls (excess → deterministic);
+ *                             defaults to 16 so a burst can never fan out unbounded
  *  - LLM_COST_INPUT_PER_MTOK / LLM_COST_OUTPUT_PER_MTOK  USD per million tokens, from the
  *    owner's contract/price sheet — no prices are hard-coded
  *  - LLM_DAILY_BUDGET_USD          hard daily dollar cap across all stores
@@ -68,6 +71,10 @@ export class LlmRouterService {
   private num(k: string): number | null {
     const v = Number(this.config.get<string>(k));
     return Number.isFinite(v) && v > 0 ? v : null;
+  }
+
+  private maxConcurrency(): number {
+    return this.num('LLM_MAX_CONCURRENCY') ?? 16;
   }
 
   private dailyBudget(): number {
@@ -210,7 +217,7 @@ export class LlmRouterService {
       dailyTokenBudget: budget,
       tokensUsedToday: used,
       budgetExhausted: used >= budget,
-      maxConcurrency: this.num('LLM_MAX_CONCURRENCY'),
+      maxConcurrency: this.maxConcurrency(),
       inFlight: this.inFlight,
       costMetering: priced,
       spend: {
@@ -344,8 +351,7 @@ export class LlmRouterService {
       this.metrics.increment(`ai.llm.${blocked}`);
       return { ok: false, reason: blocked, attempts: 0 };
     }
-    const maxConc = this.num('LLM_MAX_CONCURRENCY');
-    if (maxConc !== null && this.inFlight >= maxConc) {
+    if (this.inFlight >= this.maxConcurrency()) {
       this.metrics.increment('ai.llm.rate_limited');
       return { ok: false, reason: 'rate_limited', attempts: 0 };
     }
@@ -418,10 +424,6 @@ export class LlmRouterService {
           timeoutMs,
         );
         if (!result.text?.trim()) throw new EmptyCompletion();
-        await this.save(provider.providerId, { failures: 0, openUntil: 0 });
-        this.metrics.increment('ai.llm.success');
-        this.metrics.increment(`ai.llm.success.${provider.providerId}`);
-        this.metrics.increment('ai.llm.latency_ms_total', Date.now() - started);
         if (result.inputTokens)
           this.metrics.increment('ai.llm.tokens_in', result.inputTokens);
         if (result.outputTokens)
@@ -438,6 +440,26 @@ export class LlmRouterService {
           result.costMicroUsd = micro;
         }
         await this.addSpend(used, micro, params.tenantId);
+        // Cut off at the output-token limit: paid for (metered above) but half a sentence is
+        // not an answer. Not a provider fault either, so the circuit is left alone.
+        if (
+          result.stopReason === 'max_tokens' ||
+          result.stopReason === 'length'
+        ) {
+          lastReason = 'truncated';
+          this.metrics.increment('ai.llm.failure');
+          this.metrics.increment(
+            `ai.llm.failure.${provider.providerId}.truncated`,
+          );
+          this.logger.warn(
+            `LLM provider=${provider.providerId} failed reason=truncated`,
+          );
+          continue;
+        }
+        await this.save(provider.providerId, { failures: 0, openUntil: 0 });
+        this.metrics.increment('ai.llm.success');
+        this.metrics.increment(`ai.llm.success.${provider.providerId}`);
+        this.metrics.increment('ai.llm.latency_ms_total', Date.now() - started);
         return { ok: true, result, attempts };
       } catch (e: unknown) {
         lastReason =

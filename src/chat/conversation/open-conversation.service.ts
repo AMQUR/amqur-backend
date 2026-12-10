@@ -141,6 +141,12 @@ export function redactKeepingStoreContacts(
   );
 }
 
+/** Wall-clock budget for one conversation answer, and how many first attempts it may make. */
+const ANSWER_BUDGET_MS = 60_000;
+const MAX_ATTEMPTS = 2;
+/** A retry with less time left than this could not finish a reply. */
+const MIN_RETRY_WINDOW_MS = 5_000;
+
 /**
  * The general-purpose conversation lane.
  *
@@ -890,6 +896,8 @@ export class OpenConversationService {
           release(false);
         }
       : undefined;
+    // One budget for the whole answer — first try, the single retry and a repair included.
+    const deadline = Date.now() + ANSWER_BUDGET_MS;
     const call = (extra: LlmMessage[], stream: boolean) =>
       this.router.route({
         system,
@@ -897,7 +905,7 @@ export class OpenConversationService {
         modelByProvider: this.tierModels('conversation'),
         effort: this.effortFor(lastUser),
         maxTokens: 4000,
-        timeoutMs: 90_000,
+        timeoutMs: Math.max(1_000, deadline - Date.now()),
         promptVersion: OPEN_CONVERSATION_PROMPT_VERSION,
         tenantId: input.tenantId,
         localTools,
@@ -913,7 +921,8 @@ export class OpenConversationService {
     let first = await call([], true).catch(() => null);
     for (
       let attempt = 1;
-      attempt <= 3 &&
+      attempt < MAX_ATTEMPTS &&
+      deadline - Date.now() > MIN_RETRY_WINDOW_MS &&
       !first?.ok &&
       !held &&
       !released &&
