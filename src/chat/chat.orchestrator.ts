@@ -55,6 +55,7 @@ import {
   isListedUnit,
   listedLine,
   listedWording,
+  neverGuaranteed,
   rewriteStockWords,
   vautoListingOnly,
 } from '../integrations/vauto/customer-inventory-policy';
@@ -1403,6 +1404,7 @@ export class ChatOrchestrator {
    * about the selected listed vehicle (no cards) gets it only when a stock word was rewritten.
    */
   private applyListedWording(t: Turn, reply: string): string {
+    reply = neverGuaranteed(reply);
     if (!vautoListingOnly()) return reply;
     const lang = t.lang === 'es' ? 'es' : 'en';
     if (t.vehicles?.some((v) => v.status === 'PENDING_RECONCILIATION'))
@@ -1969,7 +1971,7 @@ export class ChatOrchestrator {
             price: v.price ?? null,
             status:
               v.status === 'PENDING_RECONCILIATION'
-                ? `LISTED in the store's current inventory as of ${v.lastSeenAt ?? 'the latest export'} (not confirmed available)`
+                ? `LISTED in the store's current inventory as of ${v.lastSeenAt ?? 'the latest export'} (not confirmed available${v.lifecycle === 'IN_TRANSIT' ? '; marked IN TRANSIT, not at the store yet' : ''})`
                 : v.status,
             stock: v.stock ?? null,
           })),
@@ -3658,6 +3660,7 @@ export class ChatOrchestrator {
       store: v.rooftopName || store.name,
       asOf: v.lastSeenAt,
       timezone: store.timezone,
+      inTransit: v.lifecycle === 'IN_TRANSIT',
     });
   }
 

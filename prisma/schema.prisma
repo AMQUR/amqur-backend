@@ -374,6 +374,20 @@ model Vehicle {
   /// Raw provider payload snippet for audit (minimized)
   rawSource Json?
 
+  // ── Field-level reconciliation (closure-inventory, additive) ──
+  /// Per-field verification records: { version, computedAt, fields: { identity, description,
+  /// stockNumber, storeMapping, condition, price, photos, detailUrl, freshness, lifecycle } },
+  /// each { verified, rule, asOf, sourceRecordId, rooftopId, reasons, evidence }.
+  fieldVerification    Json?
+  /// Derived: RECONCILED_BASIC | PENDING_RECONCILIATION (null until first computed).
+  reconciliationStatus String?
+  /// ON_LOT | IN_TRANSIT | UNKNOWN | MISSING | SOLD_OR_REMOVED (null until first computed).
+  lifecycleState       String?
+  /// Complete successful imports of this row's feed, in a row, that did not contain it.
+  consecutiveAbsences  Int     @default(0)
+  /// Staff-only evidence of what the feed row carried (hashes, counts, hosts — never published).
+  feedObserved         Json?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -947,6 +961,9 @@ model InventoryImportRun {
   sourceModifiedAt DateTime?
   downloadedAt     DateTime?
   validatedAt      DateTime?
+
+  /// Column names of the export header as received (names only, no row values).
+  headerColumns Json?
 
   startedAt   DateTime  @default(now())
   completedAt DateTime?
