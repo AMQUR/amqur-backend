@@ -29,11 +29,15 @@ export function vautoListedMode(): boolean {
   );
 }
 
-/** Customer replies about vAuto units must say "listed", never "in stock" or "available". */
+/**
+ * Customer replies about listed vAuto units must say "listed", never "in stock" or "available".
+ * True whenever listed mode is on: the availability switch no longer turns the wording off for
+ * every unit at once. A unit leaves listed wording only by its own verification — its row
+ * status becomes AVAILABLE or IN_TRANSIT when lifecycle and freshness verify AND the
+ * availability switch is on (inventory-reconciliation/field-verification.ts deriveRowStatus).
+ */
 export function vautoListingOnly(): boolean {
-  return (
-    vautoListedMode() && process.env.AMQUR_VAUTO_PUBLISH_AVAILABILITY !== 'true'
-  );
+  return vautoListedMode();
 }
 
 /** Status clause for customer searches: listed vAuto units join the sellable statuses. */
@@ -143,9 +147,20 @@ function exportTime(
  */
 export function listedLine(
   lang: 'en' | 'es',
-  o: { store?: string | null; asOf?: string | null; timezone?: string | null },
+  o: {
+    store?: string | null;
+    asOf?: string | null;
+    timezone?: string | null;
+    /** The feed itself marks the unit in transit: say so; it is not at the store yet. */
+    inTransit?: boolean;
+  },
 ): string {
   const when = exportTime(lang, o.asOf, o.timezone);
+  if (o.inTransit) {
+    if (lang === 'es')
+      return `Aparece en el inventario actual de ${o.store || 'la agencia'} al ${when ?? 'último corte de inventario'}, marcado en tránsito: aún no está en la agencia — confirme la llegada con la agencia.`;
+    return `It's listed in ${o.store ? `${o.store}'s` : "the store's"} current inventory as of ${when ?? 'the latest inventory export'}, marked in transit: it isn't at the store yet — please confirm arrival with the store.`;
+  }
   if (lang === 'es')
     return `Aparece en el inventario actual de ${o.store || 'la agencia'} al ${when ?? 'último corte de inventario'} — confirme con la agencia.`;
   return `It's listed in ${o.store ? `${o.store}'s` : "the store's"} current inventory as of ${when ?? 'the latest inventory export'} — please confirm with the store.`;
@@ -197,4 +212,39 @@ export function listedWording(text: string, lang: 'en' | 'es'): string {
   if (!out.includes(LISTED_NOTE[lang]))
     out = `${out.trimEnd()} ${LISTED_NOTE[lang]}`;
   return out;
+}
+
+/**
+ * Availability is never promised, for any unit and in any mode: "guaranteed available" and
+ * its variants are reduced to the plain statement. Only phrases that tie a guarantee to
+ * availability are touched (a warranty or a rate "guarantee" is someone else's subject);
+ * text without such a phrase comes back unchanged.
+ */
+export function neverGuaranteed(text: string): string {
+  return text
+    .replace(
+      /\bguaranteed(?: to be)?(?: still)? (?=(?:available|in stock|on the lot|listed)\b)/gi,
+      '',
+    )
+    .replace(
+      /\bavailability is guaranteed\b/gi,
+      'availability is confirmed by the store',
+    )
+    .replace(
+      /\b(?:we|I) (?:can )?guarantee (?:that )?it(?:'s|’s| is)(?: still)? (?=(?:available|in stock|on the lot)\b)/gi,
+      'the store confirms whether it is ',
+    )
+    .replace(
+      /\b(?:we|I) (?:can )?guarantee availability\b/gi,
+      'the store confirms availability',
+    )
+    .replace(
+      /\bdisponibilidad (?:está )?garantizada\b/gi,
+      'disponibilidad la confirma la agencia',
+    )
+    .replace(
+      /\bgarantizad[oa]s? (?=(?:disponibles?|en existencia|en inventario)\b)/gi,
+      '',
+    )
+    .replace(/\b(disponibles?|en existencia) garantizad[oa]s?\b/gi, '$1');
 }

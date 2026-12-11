@@ -42,6 +42,11 @@ export type InventoryVehicle = {
   /** True for synthetic local-demo fixtures (never present in production reads). */
   simulated?: boolean;
   freshnessState?: 'FRESH' | 'DEGRADED' | 'STALE' | 'UNAVAILABLE' | null;
+  /**
+   * Set to 'IN_TRANSIT' only when the feed itself marks the unit in transit (verified
+   * lifecycle field). Absent otherwise — it never states that a unit is on the lot.
+   */
+  lifecycle?: 'IN_TRANSIT';
 
   // ── Sales-desk fields (flag `salesDeskCards`); absent when the flag is off ──
   /**

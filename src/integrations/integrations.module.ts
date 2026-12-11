@@ -20,6 +20,7 @@ import { LeadsModule } from '../leads/leads.module';
 import { MetaGraphLeadClientService } from './meta/meta-graph-lead.client';
 import { MetaLeadsInboxProcessor } from './meta/meta-leads-inbox.processor';
 import { FeatureFlagsModule } from '../feature-flags/feature-flags.module';
+import { InventoryReconciliationModule } from '../inventory-reconciliation/inventory-reconciliation.module';
 import { LeadDeliveryService } from './adf/lead-delivery.service';
 import { LeadAppointmentUpdateService } from './adf/lead-appointment-update.service';
 import { LeadDeliveryRouteService } from './adf/lead-delivery-route.service';
@@ -40,6 +41,7 @@ import { DeliveryDiagnosticsService } from './adf/delivery-diagnostics.service';
     InventoryModule,
     LeadsModule,
     FeatureFlagsModule,
+    InventoryReconciliationModule,
   ],
   controllers: [
     IntegrationsHealthController,

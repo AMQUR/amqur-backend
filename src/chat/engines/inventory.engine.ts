@@ -15,6 +15,10 @@ import {
   groupVehicleScope,
 } from '../../group-routing/group-read-scope';
 import { isProductionTier } from '../../config/deployment-tier';
+import {
+  fieldVerified,
+  stockNumberAmbiguous,
+} from '../../inventory-reconciliation/field-verification';
 
 export type InventoryCriteria = {
   tenantId: string;
@@ -168,14 +172,23 @@ export class InventoryEngine {
     v: Vehicle,
   ): InventoryVehicle & { features?: string[]; condition?: string | null } {
     const fromVauto = v.source?.startsWith(VAUTO_SFTP_SOURCE) === true;
+    // Per-field policy for vAuto units: the publish switch is a hard gate, and the field's
+    // own verification record must also say verified. Either one missing withholds the value.
     const showPrice =
-      !fromVauto || process.env.AMQUR_VAUTO_PUBLISH_PRICES === 'true';
+      !fromVauto ||
+      (process.env.AMQUR_VAUTO_PUBLISH_PRICES === 'true' &&
+        fieldVerified(v.fieldVerification, 'price'));
     const showPhotos =
-      !fromVauto || process.env.AMQUR_VAUTO_PUBLISH_PHOTOS === 'true';
+      !fromVauto ||
+      (process.env.AMQUR_VAUTO_PUBLISH_PHOTOS === 'true' &&
+        fieldVerified(v.fieldVerification, 'photos'));
+    // A stock number two VINs of the store share does not identify a unit: it is not quoted.
+    const stockAmbiguous =
+      fromVauto && stockNumberAmbiguous(v.fieldVerification);
     return {
       id: v.id,
       vin: v.vin,
-      stock: v.stock,
+      stock: stockAmbiguous ? null : v.stock,
       year: v.year,
       make: v.make,
       model: v.model,
@@ -210,6 +223,11 @@ export class InventoryEngine {
       freshnessState: fromVauto
         ? vautoCardFreshness(v)
         : (v.freshnessState ?? null),
+      ...(fromVauto &&
+      v.lifecycleState === 'IN_TRANSIT' &&
+      fieldVerified(v.fieldVerification, 'lifecycle')
+        ? { lifecycle: 'IN_TRANSIT' as const }
+        : {}),
     };
   }
 
@@ -409,6 +427,8 @@ export class InventoryEngine {
         AND: [customerInventoryFreshness()],
       },
     });
+    // Two VINs sharing the stock number: the lookup cannot say which one was meant.
+    if (row && stockNumberAmbiguous(row.fieldVerification)) return null;
     return row ? InventoryEngine.toCard(row) : null;
   }
 
