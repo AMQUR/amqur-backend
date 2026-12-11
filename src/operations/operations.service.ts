@@ -35,6 +35,7 @@ import { DisabledVoiceProvider } from '../integrations/voice/voice.provider';
 import {
   exceptConversations,
   exceptOfConversations,
+  realTraffic,
   findSyntheticTraffic,
   NO_SYNTHETIC,
   SYNTHETIC_FLAG,
@@ -1334,21 +1335,29 @@ export class OperationsService {
       [serviceFollowUpsOpen, salesFollowUpsOpen],
     ] = await Promise.all([
       this.prisma.lead.count({
-        where: { ...base, status: { in: ['OPEN', 'CONTACTED'] } },
+        where: {
+          ...base,
+          isSynthetic: false,
+          status: { in: ['OPEN', 'CONTACTED'] },
+        },
       }),
-      this.prisma.lead.count({ where: { ...base, status: 'QUALIFIED' } }),
-      this.prisma.lead.count({ where: { ...base, status: 'CONVERTED' } }),
+      this.prisma.lead.count({
+        where: { ...base, isSynthetic: false, status: 'QUALIFIED' },
+      }),
+      this.prisma.lead.count({
+        where: { ...base, isSynthetic: false, status: 'CONVERTED' },
+      }),
       this.prisma.analyticsEvent.count({
-        where: { ...base, eventType: 'deal.sold_recorded' },
+        where: { ...base, isSynthetic: false, eventType: 'deal.sold_recorded' },
       }),
       this.prisma.appointment.groupBy({
         by: ['status'],
-        where: base,
+        where: { ...base, isSynthetic: false },
         _count: { _all: true },
       }),
       this.prisma.appointment.groupBy({
         by: ['status'],
-        where: { ...base, type: 'SERVICE' },
+        where: { ...base, isSynthetic: false, type: 'SERVICE' },
         _count: { _all: true },
       }),
       surveyFollowUpsP,
@@ -1464,7 +1473,9 @@ export class OperationsService {
     const synthetic = excludeSynthetic
       ? await findSyntheticTraffic(this.prisma, scope.tenantId, since)
       : NO_SYNTHETIC;
-    const eventsWhere = { ...base, occurredAt: { gte: since } };
+    // Column marker (docs/TEST_TRAFFIC.md); the lookups above cover the legacy JSON marker.
+    const real = realTraffic(opts.includeSynthetic);
+    const eventsWhere = { ...base, occurredAt: { gte: since }, ...real };
     // A miss is an inventory answer that found nothing (`inventory_result` with count 0).
     const zeroResult = {
       ...eventsWhere,
@@ -1495,6 +1506,7 @@ export class OperationsService {
         where: {
           ...base,
           createdAt: { gte: since },
+          ...real,
           ...exceptConversations(synthetic),
         },
       }),
@@ -1502,23 +1514,39 @@ export class OperationsService {
         where: {
           ...base,
           createdAt: { gte: since },
+          ...real,
           ...exceptOfConversations(synthetic),
         },
       }),
       this.prisma.lead.count({
-        where: { ...base, stage: 'HOT', status: { in: ['OPEN', 'CONTACTED'] } },
+        where: {
+          ...base,
+          ...real,
+          stage: 'HOT',
+          status: { in: ['OPEN', 'CONTACTED'] },
+        },
       }),
       this.prisma.appointment.count({
         where: {
           ...base,
+          ...real,
           status: { in: ['REQUESTED', 'PENDING_CONFIRMATION'] },
         },
       }),
       this.prisma.appointment.count({
-        where: { ...base, status: 'CONFIRMED', createdAt: { gte: since } },
+        where: {
+          ...base,
+          ...real,
+          status: 'CONFIRMED',
+          createdAt: { gte: since },
+        },
       }),
       this.prisma.escalation.count({
-        where: { ...base, status: { in: ['OPEN', 'ACKNOWLEDGED'] } },
+        where: {
+          ...base,
+          ...real,
+          status: { in: ['OPEN', 'ACKNOWLEDGED'] },
+        },
       }),
       this.prisma.partsInquiry.count({
         where: {
@@ -1559,6 +1587,7 @@ export class OperationsService {
       this.prisma.analyticsEvent.findMany({
         where: {
           ...base,
+          ...real,
           eventType: 'ai.reply_feedback',
           occurredAt: { gte: since },
         },
@@ -1699,6 +1728,7 @@ export class OperationsService {
       this.prisma.appointment.count({
         where: {
           ...base,
+          isSynthetic: false,
           status: 'COMPLETED',
           OR: [
             { completedAt: { gte: since } },
@@ -1709,22 +1739,25 @@ export class OperationsService {
       this.prisma.appointment.count({
         where: {
           ...base,
+          isSynthetic: false,
           status: 'NO_SHOW',
           updatedAt: { gte: since },
         },
       }),
       this.prisma.appointment.count({
-        where: { ...base, status: 'CONFIRMED' },
+        where: { ...base, isSynthetic: false, status: 'CONFIRMED' },
       }),
       this.prisma.appointment.count({
         where: {
           ...base,
+          isSynthetic: false,
           status: { in: ['REQUESTED', 'PENDING_CONFIRMATION'] },
         },
       }),
       this.prisma.appointment.count({
         where: {
           ...base,
+          isSynthetic: false,
           status: 'CANCELLED',
           canceledAt: { gte: since },
         },
@@ -1772,6 +1805,7 @@ export class OperationsService {
       this.prisma.analyticsEvent.count({
         where: {
           ...base,
+          isSynthetic: false,
           eventType: 'handoff_requested',
           occurredAt: { gte: since },
         },

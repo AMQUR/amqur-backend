@@ -1,3 +1,4 @@
+import { syntheticStamp } from '../test-traffic/traffic-context';
 import {
   BadRequestException,
   Injectable,
@@ -220,6 +221,7 @@ export class FinanceRequestService {
     const vehicle = row.vehicleVin ? ` VIN ${row.vehicleVin}` : '';
     await this.prisma.escalation.create({
       data: {
+        ...syntheticStamp(),
         tenantId: row.tenantId,
         locationId: row.locationId,
         conversationId: row.conversationId,

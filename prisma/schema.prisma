@@ -446,6 +446,14 @@ model Conversation {
   appointments Appointment[]
   escalations  Escalation[]
 
+  /// Test traffic (docs/TEST_TRAFFIC.md): set at creation from a valid test-run token, or by an
+  /// audited manual classification. Never set by a heuristic or in bulk.
+  isSynthetic Boolean @default(false)
+  testRunId   String?
+
+  /// TEST_RUN (token at creation) | MANUAL (admin classification with evidence) | null (real)
+  trafficClass String?
+
   lastActivityAt DateTime @default(now())
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
@@ -477,6 +485,9 @@ model Message {
 
   /// Optional structured payload (vehicle cards, payment, etc.)
   metadata Json?
+
+  /// Copied from the conversation when the row is written (docs/TEST_TRAFFIC.md).
+  isSynthetic Boolean @default(false)
 
   createdAt DateTime @default(now())
 
@@ -549,6 +560,18 @@ model Lead {
   nextBestAction String?
 
   deliveries LeadDelivery[]
+
+  /// Test traffic (docs/TEST_TRAFFIC.md): set at creation from a valid test-run token, or by an
+  /// audited manual classification. Never set by a heuristic or in bulk.
+  isSynthetic Boolean @default(false)
+  testRunId   String?
+
+  /// Cross-conversation dedupe (docs/LEAD_DEDUPE.md): { department, intent, vehicleKey, requestKey }
+  dedupeFacts           Json?
+  /// Hint only — a lead that may be the same person/opportunity; never an automatic merge.
+  possibleDuplicateOfId String?
+  duplicateHint         String?
+  engagements           LeadEngagement[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -640,6 +663,11 @@ model Appointment {
   cancelReason      String?
   completedAt       DateTime?
 
+  /// Test traffic (docs/TEST_TRAFFIC.md): set at creation from a valid test-run token, or by an
+  /// audited manual classification. Never set by a heuristic or in bulk.
+  isSynthetic Boolean @default(false)
+  testRunId   String?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -721,6 +749,11 @@ model Escalation {
   status   EscalationStatus  @default(OPEN)
   summary  String?
   metadata Json?
+
+  /// Test traffic (docs/TEST_TRAFFIC.md): set at creation from a valid test-run token, or by an
+  /// audited manual classification. Never set by a heuristic or in bulk.
+  isSynthetic Boolean @default(false)
+  testRunId   String?
 
   notifiedAt DateTime?
   resolvedAt DateTime?
@@ -1571,6 +1604,11 @@ model AnalyticsEvent {
   conversationExternalKey String?
   occurredAt              DateTime @default(now())
 
+  /// Test traffic (docs/TEST_TRAFFIC.md): set at creation from a valid test-run token, or by an
+  /// audited manual classification. Never set by a heuristic or in bulk.
+  isSynthetic Boolean @default(false)
+  testRunId   String?
+
   @@index([tenantId, eventType, occurredAt])
   @@index([tenantId, locationId, occurredAt])
 }
@@ -2284,6 +2322,11 @@ model LeadDelivery {
 
   events             LeadDeliveryEvent[]
   appointmentUpdates LeadAppointmentUpdate[]
+
+  /// Test traffic (docs/TEST_TRAFFIC.md): set at creation from a valid test-run token, or by an
+  /// audited manual classification. Never set by a heuristic or in bulk.
+  isSynthetic Boolean @default(false)
+  testRunId   String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -3177,4 +3220,80 @@ model ConfigAudit {
   @@index([tenantId, createdAt])
   @@index([dealerGroupId, createdAt])
   @@index([entity, entityId])
+}
+
+// ───────────────────────── Test traffic + lead dedupe (feat/closure-traffic) ─────────────────────────
+
+enum TestRunPurpose {
+  EVALUATION
+  PRODUCTION_PROBE
+  QA
+  LOAD
+}
+
+/// A declared run of test traffic. Its signed token (never stored) marks conversations synthetic
+/// at creation. tenantId null = platform-wide (SUPER_ADMIN only).
+model TestRun {
+  id String @id @default(cuid())
+
+  label   String
+  purpose TestRunPurpose
+
+  /// null = platform-wide
+  tenantId String?
+
+  /// Isolated test lead destination (must also be on the TEST_LEAD_DESTINATIONS allow-list).
+  testLeadDestination String?
+
+  createdByUserId String?
+  createdAt       DateTime  @default(now())
+  expiresAt       DateTime
+  revokedAt       DateTime?
+  revokedByUserId String?
+
+  @@index([tenantId, createdAt])
+}
+
+/// One conversation's contact with an existing lead that did NOT become a new lead/delivery
+/// (suppressed duplicate), plus how it was resolved. History is never deleted by dedupe.
+model LeadEngagement {
+  id String @id @default(cuid())
+
+  tenantId   String
+  locationId String?
+
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  conversationId String
+
+  /// SUPPRESSED_DUPLICATE
+  kind      String  @default("SUPPRESSED_DUPLICATE")
+  /// Why it was suppressed, e.g. same_contact_vehicle_intent_within_window
+  reason    String
+  /// phone | email | phone+email
+  matchedOn String
+  /// What was asked (department, intent, vehicle label) — no contact details.
+  summary   String?
+  /// The submitted lead fields, kept so an override can create the lead through the normal path.
+  snapshot  Json?
+
+  isSynthetic Boolean @default(false)
+
+  /// null while suppressed | DELIVER_ANYWAY | SPLIT | NEW_OPPORTUNITY
+  resolution       String?
+  resolvedAt       DateTime?
+  resolvedByUserId String?
+  /// The lead created when the engagement was resolved into its own lead.
+  resultLeadId     String?
+
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([tenantId, conversationId, leadId])
+  @@index([tenantId, resolution, createdAt])
+  @@index([leadId])
+  @@index([conversationId])
 }

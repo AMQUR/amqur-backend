@@ -259,6 +259,8 @@ export class OpsWatchdogService {
   ): Promise<OpsCondition[]> {
     const where: Prisma.LeadDeliveryWhereInput = {
       ...this.where(scope),
+      // Test-traffic deliveries are BLOCKED by design and are not a delivery problem.
+      isSynthetic: false,
       status: { in: ['DEAD', 'FAILED', 'BLOCKED'] },
       updatedAt: { gte: new Date(now.getTime() - EVENT_LOOKBACK_MS) },
     };
@@ -328,6 +330,7 @@ export class OpsWatchdogService {
       by: ['tenantId'],
       where: {
         ...this.where(scope),
+        isSynthetic: false,
         status: 'ACCEPTED',
         deliveryMode: 'live',
         // Only a provider whose delivery status AMQUR can read. Plain SMTP never reports it.
@@ -443,6 +446,8 @@ export class OpsWatchdogService {
       by: ['tenantId'],
       where: {
         ...this.where(scope),
+        // A test-traffic handoff never notifies anyone, on purpose.
+        isSynthetic: false,
         status: 'OPEN',
         notifiedAt: null,
         createdAt: {

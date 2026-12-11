@@ -10,6 +10,7 @@ import {
   exceptOfLeads,
   findSyntheticTraffic,
   NO_SYNTHETIC,
+  realTraffic,
 } from '../synthetic-traffic';
 
 /**
@@ -36,7 +37,12 @@ export class LeadFunnelService {
     const synthetic = opts.includeSynthetic
       ? NO_SYNTHETIC
       : await findSyntheticTraffic(this.prisma, scope.tenantId, since);
-    const window = { ...where, createdAt: { gte: since } };
+    const window = {
+      ...where,
+      createdAt: { gte: since },
+      // Lead, LeadDelivery and Appointment all carry the test-traffic column.
+      ...realTraffic(opts.includeSynthetic),
+    };
     const inWindow = { ...window, ...exceptOfLeads(synthetic) };
     const ofConversation = { ...window, ...exceptOfConversations(synthetic) };
     // "Real" is decided by HOW the hand-off was made, not only by where the route points: the

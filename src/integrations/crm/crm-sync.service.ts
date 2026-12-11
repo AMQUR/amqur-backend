@@ -130,6 +130,23 @@ export class CrmSyncService implements OnModuleInit {
     event: 'lead.created' | 'lead.updated',
   ): Promise<LeadRouteOutcome> {
     const routes: LeadRouteOutcome['routes'] = [];
+    // Test traffic (docs/TEST_TRAFFIC.md) never reaches a store's CRM: no Tekion job and no
+    // CRM webhook. The ADF path below still records a delivery row for it, which is BLOCKED
+    // `synthetic_test_traffic` unless its test run names an allow-listed test destination.
+    const traffic = await this.prisma.lead.findFirst({
+      where: { id: leadId, tenantId },
+      select: { isSynthetic: true },
+    });
+    if (traffic?.isSynthetic) {
+      this.metrics.increment('crm.synthetic_lead_not_routed');
+      try {
+        const r = await this.leadDelivery.enqueueForLead(tenantId, leadId);
+        if (r.status === 'enqueued') routes.push('adf');
+      } catch {
+        this.metrics.increment('adf.delivery.enqueue_error');
+      }
+      return { queued: routes.length > 0, routes };
+    }
     const gate = await this.tekionGate(tenantId, locationId);
     if (gate.open) {
       await this.prisma.lead.updateMany({
