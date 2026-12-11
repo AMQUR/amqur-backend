@@ -135,23 +135,163 @@ export function tekionBlockReason(
   if (!cfg.auth) return 'tekion_auth_flow_not_recorded_from_official_docs';
   if (!cfg.endpoints[op])
     return 'tekion_endpoint_not_recorded_from_official_docs';
+  // A recorded contract that could send credentials off-origin, traverse paths or pollute
+  // prototypes is refused before any request is built.
+  const problem =
+    tekionAuthSpecProblem(cfg.auth) ??
+    tekionEndpointSpecProblem(cfg.endpoints[op]);
+  if (problem) return `tekion_recorded_contract_invalid:${problem}`;
   return null;
+}
+
+const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor']);
+const FIELD_PATH = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$/;
+const HEADER_NAME = /^[A-Za-z0-9-]+$/;
+
+/** A dot path of plain identifiers, none of which can reach an object's prototype. */
+export function isSafeFieldPath(path: unknown): path is string {
+  return (
+    typeof path === 'string' &&
+    FIELD_PATH.test(path) &&
+    !path.split('.').some((p) => FORBIDDEN_SEGMENTS.has(p))
+  );
+}
+
+/**
+ * A recorded path must be origin-relative: exactly one leading '/', no scheme, no '//'
+ * (protocol-relative), no backslash, no dot segments, no query/fragment, no control chars.
+ */
+export function isSafeRelativePath(path: unknown): path is string {
+  if (typeof path !== 'string' || !path.startsWith('/')) return false;
+  if (path.includes('//') || path.includes('\\')) return false;
+  if (/[?#@\s\u0000-\u001f]/.test(path) || /%2f|%5c|%2e/i.test(path))
+    return false;
+  // "{name}" placeholders are the only place braces may appear.
+  if (/[{}]/.test(path.replace(/\{\w+\}/g, ''))) return false;
+  return !path.split('/').some((seg) => seg === '.' || seg === '..');
+}
+
+/** Why a recorded endpoint spec may not be used (or saved), or null when it is acceptable. */
+export function tekionEndpointSpecProblem(
+  spec: TekionEndpointSpec | undefined,
+): string | null {
+  if (!spec) return 'endpoint_missing';
+  if (!['GET', 'POST', 'PUT', 'PATCH'].includes(spec.method))
+    return 'method_not_allowed';
+  if (!isSafeRelativePath(spec.path)) return 'endpoint_path_not_origin_relative';
+  for (const [providerField, inputField] of Object.entries(
+    spec.requestMap ?? {},
+  ))
+    if (!isSafeFieldPath(providerField) || !isSafeFieldPath(inputField))
+      return 'request_map_field_not_allowed';
+  for (const f of [
+    spec.referenceField,
+    spec.statusField,
+    spec.confirmedStartField,
+    spec.readBack?.referenceField,
+  ])
+    if (f !== undefined && !isSafeFieldPath(f))
+      return 'response_field_not_allowed';
+  if (
+    spec.idempotencyHeader !== undefined &&
+    !HEADER_NAME.test(spec.idempotencyHeader)
+  )
+    return 'header_name_not_allowed';
+  if (spec.readBack && !isSafeRelativePath(spec.readBack.path))
+    return 'read_back_path_not_origin_relative';
+  return null;
+}
+
+export function tekionAuthSpecProblem(
+  auth: TekionAuthSpec | null,
+): string | null {
+  if (!auth) return 'auth_missing';
+  if (!isSafeRelativePath(auth.tokenPath) || /[{}]/.test(auth.tokenPath))
+    return 'token_path_not_origin_relative';
+  for (const f of [
+    auth.clientIdField,
+    auth.clientSecretField,
+    auth.tokenField,
+    ...Object.keys(auth.extraFields ?? {}),
+  ])
+    if (!isSafeFieldPath(f)) return 'auth_field_not_allowed';
+  if (auth.dealerHeader !== undefined && !HEADER_NAME.test(auth.dealerHeader))
+    return 'header_name_not_allowed';
+  return null;
+}
+
+/** Thrown before any request leaves when the resolved target is not the configured origin. */
+export class TekionUnsafeRequestError extends Error {
+  constructor(detail: string) {
+    super(`tekion_unsafe_request:${detail}`);
+  }
+}
+
+/** Resolve an origin-relative path and prove it is still the configured HTTPS origin. */
+export function resolveTekionUrl(baseUrl: string, path: string): URL {
+  if (!isSafeRelativePath(path))
+    throw new TekionUnsafeRequestError('path_not_origin_relative');
+  const base = new URL(baseUrl);
+  const url = new URL(path, base);
+  if (
+    base.protocol !== 'https:' ||
+    url.protocol !== 'https:' ||
+    url.origin !== base.origin ||
+    url.username ||
+    url.password
+  )
+    throw new TekionUnsafeRequestError('resolved_origin_mismatch');
+  return url;
+}
+
+/** Fill "{name}" placeholders; null when a value could change the path's structure. */
+export function fillTekionPath(
+  template: string,
+  input: Record<string, unknown>,
+): string | null {
+  let bad = false;
+  const filled = template.replace(/\{(\w+)\}/g, (_m, name: string) => {
+    const raw = Object.prototype.hasOwnProperty.call(input, name)
+      ? input[name]
+      : undefined;
+    const v =
+      typeof raw === 'string' || typeof raw === 'number' ? String(raw) : '';
+    if (
+      !v ||
+      v === '.' ||
+      v === '..' ||
+      /[/\\\u0000-\u001f]/.test(v) ||
+      v.length > 200
+    ) {
+      bad = true;
+      return '';
+    }
+    return encodeURIComponent(v);
+  });
+  return bad ? null : filled;
 }
 
 function dig(obj: unknown, path?: string): unknown {
   if (!path) return undefined;
+  if (!isSafeFieldPath(path)) return undefined;
   let cur: unknown = obj;
   for (const p of path.split('.')) {
     if (cur === null || typeof cur !== 'object') return undefined;
+    // Own properties only: never walk into an inherited (prototype) member.
+    if (!Object.prototype.hasOwnProperty.call(cur, p)) return undefined;
     cur = (cur as Record<string, unknown>)[p];
   }
   return cur;
 }
+/** Null-prototype containers, own-property checks, and no prototype-reaching segment. */
 function put(obj: Record<string, unknown>, path: string, value: unknown) {
+  if (!isSafeFieldPath(path)) return;
   const parts = path.split('.');
   let cur = obj;
   for (const p of parts.slice(0, -1)) {
-    if (typeof cur[p] !== 'object' || cur[p] === null) cur[p] = {};
+    const own = Object.prototype.hasOwnProperty.call(cur, p) ? cur[p] : null;
+    if (typeof own !== 'object' || own === null)
+      cur[p] = Object.create(null) as Record<string, unknown>;
     cur = cur[p] as Record<string, unknown>;
   }
   cur[parts[parts.length - 1]] = value;
@@ -162,6 +302,7 @@ const str = (v: unknown): string | null =>
 type HttpOutcome =
   | { kind: 'ok'; body: unknown }
   | { kind: 'not_found' }
+  | { kind: 'unsafe'; detail: string }
   | { kind: 'denied'; status: number }
   | { kind: 'refused_retryable'; status: number }
   | { kind: 'rejected'; status: number };
@@ -243,8 +384,10 @@ export class TekionApiConnector extends BaseCrmConnector {
       [a.clientIdField]: cfg.clientId!,
       [a.clientSecretField]: cfg.clientSecret!,
     };
-    const res = await this.fetchImpl(new URL(a.tokenPath, cfg.baseUrl!), {
+    const res = await this.fetchImpl(resolveTekionUrl(cfg.baseUrl!, a.tokenPath), {
       method: 'POST',
+      // Credentials never follow a redirect.
+      redirect: 'error',
       headers: {
         'content-type':
           a.encoding === 'json'
@@ -275,6 +418,19 @@ export class TekionApiConnector extends BaseCrmConnector {
     idempotencyKey: string,
   ): Promise<HttpOutcome> {
     const write = spec.method !== 'GET';
+    // Build and prove the target BEFORE a token is requested: nothing is sent for an unsafe one.
+    const path = fillTekionPath(spec.path, input);
+    if (path === null) return { kind: 'unsafe', detail: 'path_value_not_allowed' };
+    let url: URL;
+    try {
+      url = resolveTekionUrl(cfg.baseUrl!, path);
+    } catch {
+      return { kind: 'unsafe', detail: 'resolved_origin_mismatch' };
+    }
+    // The filled path must still sit under the template's static prefix.
+    const prefix = new URL(spec.path.split('{')[0], cfg.baseUrl!).pathname;
+    if (!url.pathname.startsWith(prefix))
+      return { kind: 'unsafe', detail: 'path_left_recorded_prefix' };
     let token: string | null;
     try {
       token = await this.token(scope, cfg);
@@ -283,11 +439,7 @@ export class TekionApiConnector extends BaseCrmConnector {
       return { kind: 'refused_retryable', status: 0 };
     }
     if (!token) return { kind: 'denied', status: 401 };
-    const path = spec.path.replace(/\{(\w+)\}/g, (_m, name: string) =>
-      encodeURIComponent(String(input[name] ?? '')),
-    );
-    const url = new URL(path, cfg.baseUrl!);
-    const mapped: Record<string, unknown> = {};
+    const mapped = Object.create(null) as Record<string, unknown>;
     for (const [providerField, inputField] of Object.entries(requestMap ?? {}))
       if (dig(input, inputField) !== undefined)
         put(mapped, providerField, dig(input, inputField));
@@ -312,6 +464,7 @@ export class TekionApiConnector extends BaseCrmConnector {
         method: spec.method,
         headers,
         ...(write ? { body: JSON.stringify(mapped) } : {}),
+        redirect: 'error',
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch {
@@ -380,6 +533,13 @@ export class TekionApiConnector extends BaseCrmConnector {
       input.idempotencyKey,
     );
     switch (out.kind) {
+      case 'unsafe':
+        return {
+          receipt: make('BLOCKED', {
+            reason: `tekion_request_refused_unsafe:${out.detail}`,
+          }),
+          data: null,
+        };
       case 'denied':
         return {
           receipt: make('BLOCKED', {
