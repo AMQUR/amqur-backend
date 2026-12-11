@@ -11,8 +11,8 @@ import {
   resendEmailIdFromStatus,
 } from './transports/resend.transport';
 
-/** Resend `last_event` values that mean the message will not reach the recipient. */
-const FAILED_EVENTS = new Set(['bounced', 'failed', 'suppressed', 'canceled']);
+import { signalFromResendLastEvent } from './provider-events';
+
 const WATCH_WINDOW_MS = 72 * 60 * 60 * 1000;
 const BATCH = 25;
 const HOUR_MS = 60 * 60 * 1000;
@@ -22,9 +22,11 @@ export const RESEND_MONITOR_STATE_KEY = 'resend.delivery_monitor';
 export type ResendMonitorState = 'ok' | 'unauthorized';
 
 /**
- * Delivery, bounce and failure monitoring for lead mail accepted by Resend. Every few minutes
- * it asks Resend for the last event of each recently ACCEPTED live delivery and records
- * DELIVERED or DEAD (bounce). "Delivered" means the recipient's mail server took the message;
+ * Delivery, bounce and failure monitoring for lead mail accepted by Resend — the FALLBACK to
+ * the signed webhook (resend-webhook.service.ts). Every few minutes it asks Resend for the
+ * last event of each recently ACCEPTED live delivery and records DELIVERED or FAILED (typed)
+ * through the same state machine the webhook uses. When the key cannot read status (401/403)
+ * nothing is promoted: the delivery stays ACCEPTED and is shown as "receipt unknown". "Delivered" means the recipient's mail server took the message;
  * it is NOT evidence that a CRM created a lead. Needs an API key allowed to read emails.
  */
 @Injectable()
@@ -144,22 +146,26 @@ export class ResendDeliveryMonitorService {
         last_event?: unknown;
       } | null;
       const event = typeof body?.last_event === 'string' ? body.last_event : '';
-      const outcome =
-        event === 'delivered'
-          ? 'delivered'
-          : FAILED_EVENTS.has(event)
-            ? 'bounced'
-            : null;
-      if (!outcome) continue;
-      const moved = await this.deliveries
-        .recordProviderOutcome(
-          row,
-          outcome,
-          `resend:${emailId}:${event}`,
-          `resend_${event} email_id=${emailId}`,
-        )
-        .catch(() => false);
-      if (!moved) continue;
+      // Same mapping and same state machine as a signed webhook event (provider-events.ts).
+      const signal = signalFromResendLastEvent(event);
+      if (!signal || signal.kind === 'sent') continue;
+      const outcome = signal.kind === 'delivered' ? 'delivered' : 'bounced';
+      const eventId = `resend:${emailId}:${event}`;
+      const rawStatus = `resend_${event} email_id=${emailId}`;
+      const moved =
+        event === 'delivered' || event === 'bounced'
+          ? await this.deliveries
+              .recordProviderOutcome(row, outcome, eventId, rawStatus)
+              .catch(() => false)
+          : await this.deliveries
+              .recordProviderSignal(row, signal, {
+                source: 'poll',
+                providerEventId: eventId,
+                rawStatus,
+              })
+              .then((r) => r === 'applied')
+              .catch(() => false);
+      if (!moved || signal.kind === 'delayed') continue;
       if (outcome === 'delivered') out.delivered++;
       else {
         out.bounced++;

@@ -46,6 +46,18 @@ export type DeliveryEvidence =
   /** Signed provider delivery callback. */
   | { kind: 'provider_delivery_callback'; providerEventId: string }
   | { kind: 'provider_bounce'; providerEventId: string }
+  /**
+   * The mail provider reported (signed webhook or status poll) that an accepted message will
+   * not reach / was refused by the recipient. Typed; `retryable` only for a soft bounce.
+   */
+  | {
+      kind: 'provider_failure';
+      providerEventId: string;
+      reason: ProviderFailureReason;
+      retryable: boolean;
+    }
+  /** Automatic re-queue after a retryable provider failure (bounded by the caller's cap). */
+  | { kind: 'provider_retry'; reason: ProviderFailureReason; attempt: number }
   /** Explicit reconciliation input from an operator / CRM export. */
   | {
       kind: 'crm_reconciliation';
@@ -80,6 +92,16 @@ export type DeliveryEvidence =
    * acknowledgement does not count, so the delivery is queued again (caller enforces the mode).
    */
   | { kind: 'sandbox_ack_superseded'; actor: string };
+
+export const PROVIDER_FAILURE_REASONS = [
+  'hard_bounce',
+  'soft_bounce',
+  'complaint',
+  'provider_failed',
+] as const;
+export type ProviderFailureReason = (typeof PROVIDER_FAILURE_REASONS)[number];
+const isFailureReason = (v: unknown): v is ProviderFailureReason =>
+  PROVIDER_FAILURE_REASONS.includes(v as ProviderFailureReason);
 
 export type TransitionResult =
   | { ok: true; noop: false; to: DeliveryStatus }
@@ -122,6 +144,15 @@ const RULES: Record<DeliveryStatus, Rule[]> = {
     {
       from: ['BLOCKED'],
       evidence: (e) => e.kind === 'gate_reevaluation' && nonEmpty(e.reason),
+    },
+    {
+      // Only a retryable (soft-bounce) provider failure is ever re-queued automatically.
+      from: ['FAILED'],
+      evidence: (e) =>
+        e.kind === 'provider_retry' &&
+        e.reason === 'soft_bounce' &&
+        Number.isInteger(e.attempt) &&
+        e.attempt >= 1,
     },
     {
       from: [
@@ -221,6 +252,16 @@ const RULES: Record<DeliveryStatus, Rule[]> = {
         e.retryable === true &&
         nonEmpty(e.code),
     },
+    {
+      // Provider evidence against an ACCEPTED message. A complaint is the only failure that can
+      // follow DELIVERED (the mailbox took it, then reported it as spam).
+      from: ['ACCEPTED', 'DELIVERED'],
+      evidence: (e) =>
+        e.kind === 'provider_failure' &&
+        nonEmpty(e.providerEventId) &&
+        isFailureReason(e.reason) &&
+        e.retryable === (e.reason === 'soft_bounce'),
+    },
   ],
   DEAD: [
     {
@@ -276,8 +317,17 @@ export function transitionDelivery(
     if (rf !== undefined && rt !== undefined && rt < rf)
       return { ok: true, noop: true, reason: 'stale' };
     // Late failure/block after acknowledgement must not regress the row.
+    // The one failure that may follow an acknowledgement: typed provider evidence against an
+    // ACCEPTED message (or a complaint against a DELIVERED one). An older bounce arriving after
+    // DELIVERED, or anything after CRM evidence, is stale and changes nothing.
+    const providerFailureApplies =
+      to === 'FAILED' &&
+      evidence.kind === 'provider_failure' &&
+      (from === 'ACCEPTED' ||
+        (from === 'DELIVERED' && evidence.reason === 'complaint'));
     if (
       ACKNOWLEDGED.has(from) &&
+      !providerFailureApplies &&
       (to === 'FAILED' || to === 'BLOCKED' || to === 'QUEUED' || to === 'SENT')
     )
       return { ok: true, noop: true, reason: 'stale' };

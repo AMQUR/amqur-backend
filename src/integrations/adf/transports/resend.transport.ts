@@ -40,9 +40,17 @@ export function resendEmailIdFromStatus(
 export function resendIdempotencyKey(m: {
   deliveryId: string;
   xml: string;
+  /**
+   * Set only when the provider already accepted this delivery once and it is being sent AGAIN
+   * (provider-reported failure → retry / operator replay). Without it the provider would
+   * answer with the earlier message and send nothing.
+   */
+  resendSeq?: string | null;
 }): string {
   const digest = createHash('sha256').update(m.xml).digest('hex').slice(0, 32);
-  return `lead-delivery/${m.deliveryId}/${digest}`;
+  const seq =
+    m.resendSeq && /^[0-9.]{1,20}$/.test(m.resendSeq) ? `/r${m.resendSeq}` : '';
+  return `lead-delivery/${m.deliveryId}/${digest}${seq}`;
 }
 
 /** The exact JSON body sent to POST /emails. Pure, so the MIME shape is unit-tested. */

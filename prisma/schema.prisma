@@ -2212,6 +2212,12 @@ model LeadDeliveryRoute {
   /// Default NONE (nothing is sent). No dealership has confirmed a protocol yet.
   appointmentUpdates LeadDeliveryAppointmentUpdates @default(NONE)
 
+  /// closure-delivery: set when the mail provider reports a hard bounce / complaint for this
+  /// destination. The route is NOT disabled; staff review and clear it. Codes only.
+  needsReview       Boolean   @default(false)
+  needsReviewAt     DateTime?
+  needsReviewReason String?
+
   deliveries LeadDelivery[]
 
   createdAt DateTime @default(now())
@@ -2255,14 +2261,20 @@ model LeadDelivery {
   /// A sandbox acknowledgement never counts as acknowledged for a live route.
   deliveryMode String?
 
-  providerName      String?
-  providerMessageId String?
-  providerRawStatus String?
+  providerName          String?
+  providerMessageId     String?
+  providerRawStatus     String?
   /// When the delivery monitor last asked the provider about this message (rotation, not evidence).
-  providerCheckedAt DateTime?
-  crmRecordRef      String?
-  payloadSha256     String?
-  payloadBytes      Int?
+  providerCheckedAt     DateTime?
+  /// closure-delivery: the provider's own message id (Resend `email_id`) — webhook lookup key.
+  providerEmailId       String?
+  /// closure-delivery: hard_bounce | soft_bounce | complaint | provider_failed (null = none).
+  providerFailureReason String?
+  /// closure-delivery: automatic re-sends after a retryable provider failure (capped).
+  providerRetryCount    Int       @default(0)
+  crmRecordRef          String?
+  payloadSha256         String?
+  payloadBytes          Int?
 
   blockedReason String?
   lastErrorCode String?
@@ -2292,6 +2304,7 @@ model LeadDelivery {
   @@index([tenantId, status, createdAt])
   @@index([tenantId, locationId, status])
   @@index([leadId])
+  @@index([providerEmailId])
 }
 
 /// R8: per-route capability for appointment updates (proposed policy, default NONE).
@@ -2403,17 +2416,51 @@ model LeadDeliveryEvent {
   deliveryId String
   delivery   LeadDelivery @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
 
-  fromStatus LeadDeliveryStatus?
-  toStatus   LeadDeliveryStatus
-  reasonCode String?
-  evidence   Json?
+  fromStatus      LeadDeliveryStatus?
+  toStatus        LeadDeliveryStatus
+  reasonCode      String?
+  evidence        Json?
   /// "system" or a staff user id
-  actor      String              @default("system")
+  actor           String              @default("system")
+  /// closure-delivery: where the evidence came from — webhook | poll | system | staff.
+  source          String              @default("system")
+  /// closure-delivery: the provider's event id behind this row (null for internal steps).
+  providerEventId String?
 
   createdAt DateTime @default(now())
 
   @@index([deliveryId, createdAt])
   @@index([tenantId, createdAt])
+}
+
+/// closure-delivery: one row per signed provider webhook event (replay protection + audit).
+/// Holds ids, types and codes only — never a recipient address, subject or body.
+model ProviderWebhookEvent {
+  id String @id @default(cuid())
+
+  provider          String
+  /// The provider's unique delivery id (Resend: `svix-id`). Same on every retry of one event.
+  eventId           String
+  eventType         String
+  /// The provider's message id the event is about (Resend `email_id`), when present.
+  providerMessageId String?
+  /// Null until (unless) the event is matched to a delivery.
+  tenantId          String?
+  deliveryId        String?
+  /// applied | noop | ignored | pending | unmatched | unsupported
+  outcome           String
+  /// Typed detail (bounce class, failure code). Codes only.
+  detailCode        String?
+  retryable         Boolean   @default(false)
+  occurredAt        DateTime?
+  attempts          Int       @default(1)
+  receivedAt        DateTime  @default(now())
+  processedAt       DateTime?
+
+  @@unique([provider, eventId])
+  @@index([provider, receivedAt])
+  @@index([outcome, receivedAt])
+  @@index([tenantId, deliveryId])
 }
 
 // ───────────────────────────── AMQUR CRM Workforce — docs/CRM_WORKFORCE.md

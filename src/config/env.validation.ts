@@ -345,6 +345,11 @@ export const envValidationSchema = Joi.object({
    * (API + worker), never in the widget, a browser, Postgres or Redis.
    */
   RESEND_API_KEY: Joi.string().min(8).optional().allow(''),
+  /**
+   * Signing secret(s) of the Resend webhook (`whsec_…`), comma-separated during a rotation.
+   * A secret: backend services only. Unset = POST /api/webhooks/resend answers 503.
+   */
+  RESEND_WEBHOOK_SECRET: Joi.string().optional().allow(''),
   /** Live transport. Default: `resend` when RESEND_API_KEY is set, else `smtp`. */
   ADF_LIVE_TRANSPORT: Joi.string().valid('smtp', 'resend').optional().allow(''),
   ADF_SMTP_HOST: Joi.when('LEAD_DELIVERY_MODE', {
