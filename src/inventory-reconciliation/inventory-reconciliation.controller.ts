@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  Body,
   Controller,
   Get,
   Post,
@@ -19,6 +20,7 @@ import {
   VERIFICATION_FIELDS,
   type VerificationField,
 } from './field-verification';
+import { InventoryService } from '../inventory/inventory.service';
 import { InventoryReconciliationService } from './inventory-reconciliation.service';
 
 const STAFF = ['SUPER_ADMIN', 'ADMIN', 'MANAGER', 'STAFF'] as const;
@@ -33,6 +35,7 @@ const DERIVED = ['RECONCILED_BASIC', 'PENDING_RECONCILIATION', 'NOT_COMPUTED'];
 export class InventoryReconciliationController {
   constructor(
     private readonly reconciliation: InventoryReconciliationService,
+    private readonly inventory: InventoryService,
   ) {}
 
   private scope(user: AuthUser, tenantId?: string, locationId?: string) {
@@ -96,5 +99,42 @@ export class InventoryReconciliationController {
       { tenantId: scope.tenantId },
       { id: u.sub },
     );
+  }
+
+  /** Staff hold. Stays in force across feed imports until {@link releaseQuarantine}. */
+  @Roles('SUPER_ADMIN', 'ADMIN')
+  @Post('quarantine')
+  quarantine(
+    @CurrentUser() u: AuthUser,
+    @Body() body: { vin?: string; reason?: string },
+    @Query('tenantId') t?: string,
+  ) {
+    const vin = body.vin?.trim() ?? '';
+    const reason = body.reason?.trim() ?? '';
+    if (!vin || !reason) throw new BadRequestException('vin and reason are required');
+    return this.inventory.quarantineVehicle({
+      tenantId: this.scope(u, t).tenantId,
+      vin,
+      reason,
+    });
+  }
+
+  /** Authorized release. The unit returns to pending confirmation, never to available. */
+  @Roles('SUPER_ADMIN', 'ADMIN')
+  @Post('release')
+  releaseQuarantine(
+    @CurrentUser() u: AuthUser,
+    @Body() body: { vin?: string; resolution?: string },
+    @Query('tenantId') t?: string,
+  ) {
+    const vin = body.vin?.trim() ?? '';
+    const resolution = body.resolution?.trim() ?? '';
+    if (!vin || !resolution)
+      throw new BadRequestException('vin and resolution are required');
+    return this.inventory.releaseQuarantine({
+      tenantId: this.scope(u, t).tenantId,
+      vin,
+      resolution,
+    });
   }
 }

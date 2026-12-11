@@ -73,8 +73,9 @@ export function LeadDeliveries({ locationId }: { locationId: string }) {
     <div className="page">
       <h1>Lead deliveries</h1>
       <p className="muted">
-        Each lead is sent to its own rooftop’s CRM inbox as ADF. A lead counts as in the CRM only once it is matched to a CRM record.
+        Each lead is sent to its own rooftop’s CRM inbox as ADF. Provider acceptance is not dealership receipt and is not Tekion ingestion. A lead counts as in the CRM only once it is matched to a CRM record.
       </p>
+      <DeliveryDiagnostics locationId={locationId} />
       <ErrorNote error={list.error ?? routes.error} />
 
       <dl className="row" aria-label="Summary for this list">
@@ -313,5 +314,54 @@ export function LeadDeliveries({ locationId }: { locationId: string }) {
         </div>
       )}
     </div>
+  );
+}
+
+type Diag = {
+  windowDays: number;
+  overall: { total: number; everAccepted: number; receiptUnknown: number; bounced: number; byStatus: Record<string, number> };
+  routes: Array<{ routeId: string; department: string; needsReview: boolean; needsReviewReason: string | null; destination: string }>;
+};
+
+function DeliveryDiagnostics({ locationId }: { locationId: string }) {
+  const q = locationId ? `&locationId=${encodeURIComponent(locationId)}` : '';
+  const diag = useAsync(() => api<Diag>(`/ops/lead-delivery-diagnostics/summary?days=30${q}`), [locationId]);
+  const canClear = ['SUPER_ADMIN', 'ADMIN'].includes(session.user?.role ?? '');
+  const [err, setErr] = useState<string | null>(null);
+  if (diag.error && !diag.data) return <ErrorNote error={diag.error} />;
+  if (!diag.data) return null;
+  const o = diag.data.overall;
+  const review = diag.data.routes.filter((r) => r.needsReview);
+  return (
+    <Card title="Provider lifecycle (30 days)">
+      <ErrorNote error={err} />
+      <p className="small">
+        {o.total} attempts · {o.everAccepted} accepted by the mail provider · {o.receiptUnknown} accepted with no later receipt · {o.bounced} bounced.
+        Accepted is not delivered to the store and is not a Tekion match.
+      </p>
+      {!!review.length && (
+        <ul>
+          {review.map((r) => (
+            <li key={r.routeId}>
+              {r.department}: {r.destination} needs review ({r.needsReviewReason ?? 'provider signal'}).
+              {canClear && (
+                <button
+                  className="btn btn--ghost"
+                  type="button"
+                  onClick={() => {
+                    setErr(null);
+                    void api(`/ops/lead-delivery-diagnostics/routes/${r.routeId}/review-cleared`, { method: 'POST' })
+                      .then(() => diag.reload())
+                      .catch((e: unknown) => setErr(e instanceof Error ? e.message : 'Could not clear review'));
+                  }}
+                >
+                  Clear review
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Card>
   );
 }

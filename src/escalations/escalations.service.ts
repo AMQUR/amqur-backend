@@ -520,7 +520,14 @@ export class EscalationsService {
       metadata?: Prisma.InputJsonValue;
     },
     conversationState: unknown,
-  ) {
+  ): Promise<{
+    department: ReturnType<typeof deriveDepartment>;
+    priority: ReturnType<typeof derivePriority>;
+    reasonCategory: string;
+    slaDueAt: Date;
+    notificationStatus: EscalationNotificationStatus;
+    notificationReason: string;
+  }> {
     const location = params.locationId
       ? await this.prisma.location.findFirst({
           where: { id: params.locationId, tenantId: params.tenantId },
