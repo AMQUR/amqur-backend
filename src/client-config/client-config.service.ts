@@ -599,6 +599,16 @@ export class ClientConfigService {
       return n;
     });
     if (dto.profile) this.validateLinks(dto.profile.links);
+    // A brand-new dealership has none of the prerequisites, so onboarding cannot be a way
+    // around the feature-flag guard: gated flags are switched on afterwards, per flag.
+    for (const [k, v] of Object.entries(d.featureFlags ?? {})) {
+      if (!isKnownFlag(k))
+        throw new BadRequestException(`Unknown feature flag '${k}'`);
+      if (v === true && (RESERVED_FLAGS[k] || FLAG_PREREQUISITES[k]))
+        throw new ConflictException(
+          `'${k}' cannot be enabled during onboarding (${RESERVED_FLAGS[k] ?? FLAG_PREREQUISITES[k]}). Enable it afterwards under Feature flags.`,
+        );
+    }
     const existingTenant = await this.prisma.tenant.findUnique({
       where: { slug: d.tenantSlug },
       select: { id: true },
