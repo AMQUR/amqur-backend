@@ -87,6 +87,7 @@ const ROW_SELECT = {
   lifecycleState: true,
   explicitSoldEvidence: true,
   listingRemovedAt: true,
+  rawSource: true,
 } satisfies Prisma.VehicleSelect;
 
 const ABSENT_STATUSES: VehicleStatus[] = [
@@ -115,6 +116,14 @@ function websiteUrl(publicConfig: unknown): unknown {
   return publicConfig && typeof publicConfig === 'object'
     ? (publicConfig as Record<string, unknown>).websiteUrl
     : null;
+}
+
+/** Staff quarantine is the recorded reason. Computed quarantine has no reason and may clear. */
+function manualQuarantineReason(rawSource: unknown): string | null {
+  if (!rawSource || typeof rawSource !== 'object' || Array.isArray(rawSource))
+    return null;
+  const reason = (rawSource as Record<string, unknown>).quarantineReason;
+  return typeof reason === 'string' && reason.trim() ? reason.trim() : null;
 }
 
 /** Records compared without their evaluation timestamps, so an unchanged unit is not rewritten. */
@@ -399,7 +408,9 @@ export class InventoryReconciliationService {
       const keepStatus =
         (row.status === VehicleStatus.SOLD &&
           Boolean(row.explicitSoldEvidence?.trim())) ||
-        row.status === VehicleStatus.HOLD;
+        row.status === VehicleStatus.HOLD ||
+        (row.status === VehicleStatus.QUARANTINED &&
+          manualQuarantineReason(row.rawSource) !== null);
       const status = keepStatus
         ? row.status
         : (deriveRowStatus(verification, {
