@@ -39,7 +39,9 @@ describe('VIN check digit (ISO 3779 / 49 CFR 565)', () => {
   it('knows which VINs are North American', () => {
     expect(isNorthAmericanVin(jeepVin(1))).toBe(true);
     expect(isNorthAmericanVin(syntheticVin('3N1AB8CV', 'RY000001'))).toBe(true);
-    expect(isNorthAmericanVin(syntheticVin('JN1BJ1AW', 'RM000001'))).toBe(false);
+    expect(isNorthAmericanVin(syntheticVin('JN1BJ1AW', 'RM000001'))).toBe(
+      false,
+    );
   });
 });
 

@@ -68,7 +68,9 @@ export type ReasonCategory =
   | 'OTHER';
 
 /** Privacy-safe label for why the handoff exists. Reads the system-written reason only. */
-export function reasonCategory(reason: string | null | undefined): ReasonCategory {
+export function reasonCategory(
+  reason: string | null | undefined,
+): ReasonCategory {
   const r = (reason ?? '').toLowerCase();
   if (/danger|emergency|safety|threat|injur/.test(r)) return 'SAFETY';
   if (/allegation/.test(r)) return 'ALLEGATION';
@@ -234,7 +236,8 @@ export function isSlaBreached(
 ): boolean {
   if (e.slaBreachedAt) return true;
   if (!e.slaDueAt) return false;
-  if (e.acknowledgedAt) return e.acknowledgedAt.getTime() > e.slaDueAt.getTime();
+  if (e.acknowledgedAt)
+    return e.acknowledgedAt.getTime() > e.slaDueAt.getTime();
   if (e.status === 'RESOLVED' || e.status === 'DISMISSED') return false;
   return now.getTime() > e.slaDueAt.getTime();
 }
@@ -245,7 +248,10 @@ export const NOTIFY_MAX_ATTEMPTS = 5;
 /** Minutes to wait before attempt n+1 (index = attempts already made − 1). */
 export const NOTIFY_BACKOFF_MINUTES = [1, 5, 15, 60];
 
-export function nextNotifyAttemptAt(attemptsMade: number, now: Date): Date | null {
+export function nextNotifyAttemptAt(
+  attemptsMade: number,
+  now: Date,
+): Date | null {
   if (attemptsMade >= NOTIFY_MAX_ATTEMPTS) return null;
   const idx = Math.max(
     0,
@@ -334,7 +340,9 @@ export function maskName(
   const f = first?.trim();
   const l = last?.trim();
   if (!f && !l) return null;
-  return [f ? `${f[0]}.` : null, l ? `${l[0]}.` : null].filter(Boolean).join(' ');
+  return [f ? `${f[0]}.` : null, l ? `${l[0]}.` : null]
+    .filter(Boolean)
+    .join(' ');
 }
 
 /**

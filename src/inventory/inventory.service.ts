@@ -322,7 +322,11 @@ export class InventoryService {
     const resolution = params.resolution.trim().slice(0, 200);
     if (!resolution) throw new Error('quarantine_resolution_required');
     const rows = await this.prisma.vehicle.findMany({
-      where: { tenantId: params.tenantId, vin, status: VehicleStatus.QUARANTINED },
+      where: {
+        tenantId: params.tenantId,
+        vin,
+        status: VehicleStatus.QUARANTINED,
+      },
       select: { id: true, rawSource: true },
     });
     let released = 0;

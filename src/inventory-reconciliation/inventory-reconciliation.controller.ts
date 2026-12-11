@@ -111,7 +111,8 @@ export class InventoryReconciliationController {
   ) {
     const vin = body.vin?.trim() ?? '';
     const reason = body.reason?.trim() ?? '';
-    if (!vin || !reason) throw new BadRequestException('vin and reason are required');
+    if (!vin || !reason)
+      throw new BadRequestException('vin and reason are required');
     return this.inventory.quarantineVehicle({
       tenantId: this.scope(u, t).tenantId,
       vin,

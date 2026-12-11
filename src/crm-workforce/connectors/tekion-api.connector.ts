@@ -161,10 +161,24 @@ export function isSafeFieldPath(path: unknown): path is string {
  * A recorded path must be origin-relative: exactly one leading '/', no scheme, no '//'
  * (protocol-relative), no backslash, no dot segments, no query/fragment, no control chars.
  */
-export function isSafeRelativePath(path: unknown): path is string {
+function hasAsciiControl(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) <= 0x1f) return true;
+  }
+  return false;
+}
+
+export function isSafeRelativePath(
+  path: unknown,
+  opts?: { filled?: boolean },
+): path is string {
   if (typeof path !== 'string' || !path.startsWith('/')) return false;
   if (path.includes('//') || path.includes('\\')) return false;
-  if (/[?#@\s\u0000-\u001f]/.test(path) || /%2f|%5c|%2e/i.test(path))
+  if (/[?#@\s]/.test(path) || hasAsciiControl(path)) return false;
+  // A recorded template may not hide a slash, backslash or dot in percent-encoding.
+  // A path already filled by fillTekionPath may contain %2F: that function encoded a
+  // slash inside one segment and rejected raw slashes, dots and backslashes first.
+  if (opts?.filled ? /%5c|%2e/i.test(path) : /%2f|%5c|%2e/i.test(path))
     return false;
   // "{name}" placeholders are the only place braces may appear.
   if (/[{}]/.test(path.replace(/\{\w+\}/g, ''))) return false;
@@ -178,7 +192,8 @@ export function tekionEndpointSpecProblem(
   if (!spec) return 'endpoint_missing';
   if (!['GET', 'POST', 'PUT', 'PATCH'].includes(spec.method))
     return 'method_not_allowed';
-  if (!isSafeRelativePath(spec.path)) return 'endpoint_path_not_origin_relative';
+  if (!isSafeRelativePath(spec.path))
+    return 'endpoint_path_not_origin_relative';
   for (const [providerField, inputField] of Object.entries(
     spec.requestMap ?? {},
   ))
@@ -228,8 +243,12 @@ export class TekionUnsafeRequestError extends Error {
 }
 
 /** Resolve an origin-relative path and prove it is still the configured HTTPS origin. */
-export function resolveTekionUrl(baseUrl: string, path: string): URL {
-  if (!isSafeRelativePath(path))
+export function resolveTekionUrl(
+  baseUrl: string,
+  path: string,
+  opts?: { filled?: boolean },
+): URL {
+  if (!isSafeRelativePath(path, opts))
     throw new TekionUnsafeRequestError('path_not_origin_relative');
   const base = new URL(baseUrl);
   const url = new URL(path, base);
@@ -260,7 +279,9 @@ export function fillTekionPath(
       !v ||
       v === '.' ||
       v === '..' ||
-      /[/\\\u0000-\u001f]/.test(v) ||
+      v.includes('\\') ||
+      v.includes('..') ||
+      hasAsciiControl(v) ||
       v.length > 200
     ) {
       bad = true;
@@ -384,23 +405,26 @@ export class TekionApiConnector extends BaseCrmConnector {
       [a.clientIdField]: cfg.clientId!,
       [a.clientSecretField]: cfg.clientSecret!,
     };
-    const res = await this.fetchImpl(resolveTekionUrl(cfg.baseUrl!, a.tokenPath), {
-      method: 'POST',
-      // Credentials never follow a redirect.
-      redirect: 'error',
-      headers: {
-        'content-type':
+    const res = await this.fetchImpl(
+      resolveTekionUrl(cfg.baseUrl!, a.tokenPath),
+      {
+        method: 'POST',
+        // Credentials never follow a redirect.
+        redirect: 'error',
+        headers: {
+          'content-type':
+            a.encoding === 'json'
+              ? 'application/json'
+              : 'application/x-www-form-urlencoded',
+          accept: 'application/json',
+        },
+        body:
           a.encoding === 'json'
-            ? 'application/json'
-            : 'application/x-www-form-urlencoded',
-        accept: 'application/json',
+            ? JSON.stringify(fields)
+            : new URLSearchParams(fields).toString(),
+        signal: AbortSignal.timeout(this.timeoutMs),
       },
-      body:
-        a.encoding === 'json'
-          ? JSON.stringify(fields)
-          : new URLSearchParams(fields).toString(),
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+    );
     if (!res.ok) return null;
     const token = str(dig(await res.json().catch(() => null), a.tokenField));
     if (!token) return null;
@@ -420,10 +444,11 @@ export class TekionApiConnector extends BaseCrmConnector {
     const write = spec.method !== 'GET';
     // Build and prove the target BEFORE a token is requested: nothing is sent for an unsafe one.
     const path = fillTekionPath(spec.path, input);
-    if (path === null) return { kind: 'unsafe', detail: 'path_value_not_allowed' };
+    if (path === null)
+      return { kind: 'unsafe', detail: 'path_value_not_allowed' };
     let url: URL;
     try {
-      url = resolveTekionUrl(cfg.baseUrl!, path);
+      url = resolveTekionUrl(cfg.baseUrl!, path, { filled: true });
     } catch {
       return { kind: 'unsafe', detail: 'resolved_origin_mismatch' };
     }

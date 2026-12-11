@@ -204,9 +204,9 @@ describe('stored evidence', () => {
   });
 
   it('records header names only', () => {
-    expect(
-      headerColumnNames([{ ' VIN ': 'SECRETVIN', Price: '123' }]),
-    ).toEqual(['VIN', 'Price']);
+    expect(headerColumnNames([{ ' VIN ': 'SECRETVIN', Price: '123' }])).toEqual(
+      ['VIN', 'Price'],
+    );
     expect(headerColumnNames([])).toEqual([]);
   });
 });
