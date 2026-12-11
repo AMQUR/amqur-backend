@@ -64,6 +64,7 @@ import { CrmWorkforceModule } from './crm-workforce/crm-workforce.module';
 import { ClientConfigModule } from './client-config/client-config.module';
 import { TestTrafficModule } from './test-traffic/test-traffic.module';
 import { LeadDedupeAdminModule } from './leads/lead-dedupe-admin.module';
+import { OpsAlertsModule } from './ops-alerts/ops-alerts.module';
 
 import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
 import { RolesGuard } from './auth/guards/roles.guard';
@@ -156,6 +157,7 @@ function isCredentialRoute(context: ExecutionContext): boolean {
     ClientConfigModule,
     TestTrafficModule,
     LeadDedupeAdminModule,
+    OpsAlertsModule,
   ],
 
   providers: [

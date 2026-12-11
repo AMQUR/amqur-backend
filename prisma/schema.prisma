@@ -758,11 +758,36 @@ model Escalation {
   notifiedAt DateTime?
   resolvedAt DateTime?
 
+  // --- closure-escalations: handoff queue (20261210130000) ---
+  department            EscalationDepartment         @default(GENERAL)
+  priority              EscalationPriority           @default(NORMAL)
+  /// Privacy-safe category derived from `reason` (SAFETY, COMPLAINT, CALLBACK, PURCHASE, ...)
+  reasonCategory        String?
+  assignedUserId        String?
+  /// Aggregate over EscalationNotification rows. In-app only => NOT_SENT + reason.
+  notificationStatus    EscalationNotificationStatus @default(NOT_SENT)
+  notificationReason    String?
+  notificationUpdatedAt DateTime?
+  acknowledgedById      String?
+  acknowledgedAt        DateTime?
+  /// Time-to-acknowledge target. NULL = no SLA (rows that predate the queue).
+  slaDueAt              DateTime?
+  slaBreachedAt         DateTime?
+  resolvedById          String?
+  resolutionNote        String?
+  /// Historical review: never auto-notified, auto-acknowledged or auto-closed.
+  needsManagerReview    Boolean                      @default(false)
+  reviewFlaggedAt       DateTime?
+  events                EscalationEvent[]
+  notifications         EscalationNotification[]
+  // --- end closure-escalations ---
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([tenantId, status])
   @@index([conversationId])
+  @@index([tenantId, needsManagerReview, status])
 }
 
 enum EscalationUrgency {
@@ -3343,4 +3368,197 @@ model LeadEngagement {
   @@index([tenantId, resolution, createdAt])
   @@index([leadId])
   @@index([conversationId])
+}
+
+// ===== closure-escalations (20261210130000): handoff queue + internal alert system =====
+
+enum EscalationDepartment {
+  SALES
+  SERVICE
+  PARTS
+  GENERAL
+}
+
+enum EscalationPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum EscalationNotificationStatus {
+  NOT_SENT
+  QUEUED
+  SENT
+  DELIVERED
+  FAILED
+  SUPPRESSED
+}
+
+/// Full history of one escalation: who did what, when. No customer data in `detail`.
+model EscalationEvent {
+  id           String     @id @default(cuid())
+  tenantId     String
+  escalationId String
+  escalation   Escalation @relation(fields: [escalationId], references: [id], onDelete: Cascade)
+  /// CREATED | ASSIGNED | ACKNOWLEDGED | CLAIMED | PRIORITY_CHANGED | NOTE_ADDED | RESOLVED |
+  /// DISMISSED | NOTIFICATION_* | SLA_BREACHED | REVIEW_FLAGGED | REVIEW_OPENED | NOTIFY_TEAM ...
+  type         String
+  /// Staff user id, or null for the system.
+  actorUserId  String?
+  fromValue    String?
+  toValue      String?
+  /// Staff-written note (resolution note, internal note). Never a customer message.
+  note         String?
+  detail       Json?
+  createdAt    DateTime   @default(now())
+
+  @@index([escalationId, createdAt])
+  @@index([tenantId, createdAt])
+}
+
+/// Staff destination for handoff notifications. Used only when enabled AND verified by an ADMIN.
+/// Minimal table owned by the notification engine; the admin "handoff recipients" screen writes it.
+model EscalationRecipient {
+  id           String                @id @default(cuid())
+  tenantId     String
+  /// null = every location of the tenant
+  locationId   String?
+  /// null = every department
+  department   EscalationDepartment?
+  /// EMAIL | WEBHOOK
+  channel      String
+  /// Staff work e-mail address, or an https webhook URL. Never a customer address.
+  destination  String
+  label        String?
+  enabled      Boolean               @default(true)
+  verified     Boolean               @default(false)
+  verifiedById String?
+  verifiedAt   DateTime?
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+
+  @@index([tenantId, locationId, department])
+}
+
+/// One row per escalation + recipient: every external notification and its retries.
+model EscalationNotification {
+  id             String     @id @default(cuid())
+  tenantId       String
+  escalationId   String
+  escalation     Escalation @relation(fields: [escalationId], references: [id], onDelete: Cascade)
+  recipientId    String
+  /// EMAIL | WEBHOOK
+  channel        String
+  /// QUEUED | SENT | DELIVERED | FAILED
+  status         String     @default("QUEUED")
+  attemptCount   Int        @default(0)
+  nextAttemptAt  DateTime?
+  lastAttemptAt  DateTime?
+  /// Error class only (e.g. http_503, timeout, blocked_address) — never a payload.
+  lastErrorClass String?
+  completedAt    DateTime?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  @@unique([escalationId, recipientId])
+  @@index([status, nextAttemptAt])
+}
+
+/// Persistent operations incident. `dedupeKey` (code|scope|subject) is set while the incident
+/// is OPEN/ACKNOWLEDGED and cleared on RESOLVED, so a recurrence opens a new incident.
+model OpsAlert {
+  id              String             @id @default(cuid())
+  dedupeKey       String?            @unique
+  code            String
+  /// INFO | WARN | ERROR | CRITICAL
+  severity        String
+  /// watchdog | escalation
+  source          String             @default("watchdog")
+  /// null tenant = platform scope
+  tenantId        String?
+  locationId      String?
+  subject         String             @default("")
+  summary         String
+  /// Counts, ids and ages only. Never customer data.
+  details         Json?
+  firstSeenAt     DateTime           @default(now())
+  lastSeenAt      DateTime           @default(now())
+  /// Bumped when the incident opens, re-alerts, escalates or recovers: drives unread counts.
+  lastNotifiedAt  DateTime           @default(now())
+  occurrenceCount Int                @default(1)
+  /// OPEN | ACKNOWLEDGED | RESOLVED
+  status          String             @default("OPEN")
+  acknowledgedBy  String?
+  acknowledgedAt  DateTime?
+  resolvedAt      DateTime?
+  resolvedBy      String?
+  resolutionNote  String?
+  autoRecovered   Boolean            @default(false)
+  deliveries      OpsAlertDelivery[]
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  @@index([tenantId, status, lastSeenAt])
+  @@index([status, lastSeenAt])
+  @@index([code])
+}
+
+/// One row per alert + destination + kind; `attemptCount` counts every try.
+model OpsAlertDelivery {
+  id              String    @id @default(cuid())
+  alertId         String
+  alert           OpsAlert  @relation(fields: [alertId], references: [id], onDelete: Cascade)
+  /// IN_APP | WEBHOOK | ENV_WEBHOOK
+  destinationType String
+  /// OpsAlertDestination id, "env" for OPS_ALERT_WEBHOOK_URL, "in_app" for the notification center
+  destinationId   String
+  /// ALERT | REALERT | RECOVERY
+  kind            String    @default("ALERT")
+  /// PENDING | DELIVERED | FAILED | SKIPPED
+  status          String    @default("PENDING")
+  attemptCount    Int       @default(0)
+  lastErrorClass  String?
+  lastAttemptAt   DateTime?
+  nextAttemptAt   DateTime?
+  deliveredAt     DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([alertId])
+  @@index([status, nextAttemptAt])
+}
+
+/// External alert destination. Receives alerts only when enabled AND verified.
+model OpsAlertDestination {
+  id                 String    @id @default(cuid())
+  /// null = platform destination (SUPER_ADMIN only)
+  tenantId           String?
+  /// WEBHOOK
+  type               String    @default("WEBHOOK")
+  label              String
+  /// AES-256-GCM (SecretVault) — the URL may carry a token and is never returned by the API.
+  urlEnc             Json
+  urlHost            String
+  signingSecretEnc   Json
+  /// INFO | WARN | ERROR | CRITICAL
+  minSeverity        String    @default("WARN")
+  enabled            Boolean   @default(true)
+  verified           Boolean   @default(false)
+  verifiedBy         String?
+  verifiedAt         DateTime?
+  lastTestAt         DateTime?
+  lastTestOk         Boolean?
+  lastTestErrorClass String?
+  createdBy          String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@index([tenantId])
+}
+
+/// Per-user read cursor for the staff notification center.
+model OpsAlertUserState {
+  userId     String   @id
+  lastReadAt DateTime @default(now())
 }

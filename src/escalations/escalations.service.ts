@@ -5,13 +5,25 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { EscalationStatus, EscalationUrgency, Prisma } from '@prisma/client';
+import {
+  EscalationNotificationStatus,
+  EscalationStatus,
+  EscalationUrgency,
+  Prisma,
+} from '@prisma/client';
 import axios from 'axios';
 import { OutboxService } from '../integrations/core/outbox.service';
 import {
   syntheticStamp,
   turnIsSynthetic,
 } from '../test-traffic/traffic-context';
+import {
+  computeSlaDueAt,
+  deriveDepartment,
+  derivePriority,
+  hoursForDepartment,
+  reasonCategory,
+} from './escalation-rules';
 
 @Injectable()
 export class EscalationsService {
@@ -44,6 +56,15 @@ export class EscalationsService {
         summary: true,
         metadata: true,
         notifiedAt: true,
+        department: true,
+        priority: true,
+        reasonCategory: true,
+        assignedUserId: true,
+        notificationStatus: true,
+        notificationReason: true,
+        slaDueAt: true,
+        needsManagerReview: true,
+        acknowledgedAt: true,
         resolvedAt: true,
         createdAt: true,
         updatedAt: true,
@@ -67,7 +88,7 @@ export class EscalationsService {
           externalKey: params.externalKey,
         },
       },
-      select: { id: true, isSynthetic: true, testRunId: true },
+      select: { id: true, state: true, isSynthetic: true, testRunId: true },
     });
     // Test traffic (docs/TEST_TRAFFIC.md): the escalation is recorded, marked synthetic, and
     // NEVER notifies staff — no webhook call and no notification job.
@@ -78,6 +99,11 @@ export class EscalationsService {
           testRunId: conv?.testRunId ?? syntheticStamp().testRunId ?? null,
         }
       : {};
+    const queue = await this.queueColumns(params, conv?.state);
+    if (synthetic) {
+      queue.notificationStatus = EscalationNotificationStatus.SUPPRESSED;
+      queue.notificationReason = 'synthetic_conversation';
+    }
 
     // Duplicate prevention: one open logical handoff per conversation.
     const openHandoff = conv?.id
@@ -103,6 +129,19 @@ export class EscalationsService {
               summary: params.summary,
               metadata: params.metadata,
               ...stamp,
+              ...queue,
+            },
+          });
+          await tx.escalationEvent.create({
+            data: {
+              tenantId: params.tenantId,
+              escalationId: created.id,
+              type: 'CREATED',
+              detail: {
+                department: queue.department,
+                priority: queue.priority,
+                reasonCategory: queue.reasonCategory,
+              },
             },
           });
           return { escalation: created, deduped: false as const };
@@ -130,8 +169,23 @@ export class EscalationsService {
           summary: params.summary,
           metadata: params.metadata,
           ...stamp,
+          ...queue,
         },
       }));
+    if (!openHandoff) {
+      await this.prisma.escalationEvent.create({
+        data: {
+          tenantId: params.tenantId,
+          escalationId: escalation.id,
+          type: 'CREATED',
+          detail: {
+            department: queue.department,
+            priority: queue.priority,
+            reasonCategory: queue.reasonCategory,
+          },
+        },
+      });
+    }
 
     let notified = false;
     let queued = false;
@@ -156,7 +210,12 @@ export class EscalationsService {
         notified = true;
         await this.prisma.escalation.update({
           where: { id: escalation.id },
-          data: { notifiedAt: new Date() },
+          data: {
+            notifiedAt: new Date(),
+            notificationStatus: EscalationNotificationStatus.SENT,
+            notificationReason: 'legacy_crm_webhook_accepted',
+            notificationUpdatedAt: new Date(),
+          },
         });
       } catch (err: unknown) {
         const code =
@@ -181,6 +240,14 @@ export class EscalationsService {
             payload: notifyPayload,
           });
           queued = true;
+          await this.prisma.escalation.update({
+            where: { id: escalation.id },
+            data: {
+              notificationStatus: EscalationNotificationStatus.QUEUED,
+              notificationReason: 'legacy_crm_webhook_queued',
+              notificationUpdatedAt: new Date(),
+            },
+          });
         } catch (enqueueErr: unknown) {
           this.logger.error(
             `Escalation outbox enqueue failed: ${enqueueErr instanceof Error ? enqueueErr.message : 'unknown'}`,
@@ -333,6 +400,8 @@ export class EscalationsService {
       where: { id: esc.id },
       data: {
         status: EscalationStatus.ACKNOWLEDGED,
+        acknowledgedById: params.actorUserId,
+        acknowledgedAt: new Date(),
         metadata: this.mergeMeta(esc.metadata, {
           acknowledgedBy: params.actorUserId,
           acknowledgedAt: new Date().toISOString(),
@@ -362,6 +431,7 @@ export class EscalationsService {
       where: { id: esc.id },
       data: {
         status: EscalationStatus.IN_PROGRESS,
+        assignedUserId: params.actorUserId,
         metadata: this.mergeMeta(esc.metadata, {
           claimedBy: params.actorUserId,
           claimedAt: new Date().toISOString(),
@@ -390,6 +460,8 @@ export class EscalationsService {
       data: {
         status: EscalationStatus.RESOLVED,
         resolvedAt: new Date(),
+        resolvedById: params.actorUserId,
+        resolutionNote: params.note?.slice(0, 500) ?? null,
         metadata: this.mergeMeta(esc.metadata, {
           resolvedBy: params.actorUserId,
           resolveNote: params.note?.slice(0, 500) ?? null,
@@ -436,6 +508,52 @@ export class EscalationsService {
       resourceId: esc.id,
     });
     return updated;
+  }
+
+  private async queueColumns(
+    params: {
+      tenantId: string;
+      locationId?: string | null;
+      reason: string;
+      urgency?: EscalationUrgency;
+      summary?: string;
+      metadata?: Prisma.InputJsonValue;
+    },
+    conversationState: unknown,
+  ) {
+    const location = params.locationId
+      ? await this.prisma.location.findFirst({
+          where: { id: params.locationId, tenantId: params.tenantId },
+          select: {
+            departmentHours: true,
+            storeHours: true,
+            timezone: true,
+          },
+        })
+      : null;
+    const department = deriveDepartment({
+      metadata: params.metadata,
+      conversationState,
+    });
+    const priority = derivePriority({
+      urgency: params.urgency,
+      reason: params.reason,
+      summary: params.summary,
+    });
+    const sla = computeSlaDueAt({
+      from: new Date(),
+      priority,
+      hours: hoursForDepartment(location, department),
+      timeZone: location?.timezone,
+    });
+    return {
+      department,
+      priority,
+      reasonCategory: reasonCategory(params.reason),
+      slaDueAt: sla.dueAt,
+      notificationStatus: EscalationNotificationStatus.NOT_SENT,
+      notificationReason: 'in_app_only_no_verified_recipient',
+    };
   }
 
   private async requireScoped(params: {
