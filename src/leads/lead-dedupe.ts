@@ -202,11 +202,17 @@ export function judgeCandidate(
 
 export const SUPPRESS_REASON = 'same_contact_vehicle_intent_within_window';
 
+/** A conversation stays linked to another lead only while BOTH contact values still match. */
+export const fullContactMatch = (
+  a: { phone: string | null; email: string | null },
+  b: { phone: string | null; email: string | null },
+): boolean => matchedOn(a, b) === 'phone+email';
+
 export type DedupeDecision =
   | {
       outcome: 'suppress';
       leadId: string;
-      matchedOn: 'phone' | 'email' | 'phone+email';
+      matchedOn: 'phone+email';
       reason: typeof SUPPRESS_REASON;
     }
   | {
@@ -236,10 +242,18 @@ export function decideDedupe(
   const duplicates = judged.filter((j) => j.verdict === 'duplicate');
   if (duplicates.length === 1) {
     const c = duplicates[0].c;
+    // Contact details typed into a chat are unverified. One matching value (a phone OR an
+    // e-mail) is not enough to treat two conversations as the same person and hold a lead
+    // back: both must match. A single-channel match is delivered normally with a hint.
+    if (matchedOn(inc, c) !== 'phone+email')
+      return {
+        outcome: 'new',
+        hint: { kind: 'possible_duplicate:single_channel', leadId: c.id },
+      };
     return {
       outcome: 'suppress',
       leadId: c.id,
-      matchedOn: matchedOn(inc, c)!,
+      matchedOn: 'phone+email',
       reason: SUPPRESS_REASON,
     };
   }

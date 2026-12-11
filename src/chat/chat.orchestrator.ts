@@ -46,10 +46,7 @@ import { EscalationsService } from '../escalations/escalations.service';
 import { handoffReceiver } from '../escalations/handoff-receiver';
 import { vehicleKeyOf } from '../leads/lead-dedupe';
 import type { DedupeFacts } from '../leads/lead-dedupe';
-import {
-  leadDuplicateLine,
-  leadHandoffLine,
-} from './dialogue/lead-handoff-line';
+import { leadHandoffLine } from './dialogue/lead-handoff-line';
 import {
   turnIsSynthetic,
   withTrafficScope,
@@ -9246,50 +9243,39 @@ export class ChatOrchestrator {
       nextBestAction: score.nextBestAction,
       dedupe: this.leadDedupeInput(t),
     });
-    if (lead.dedupe?.outcome === 'suppressed') {
-      // The store was already handed this request by an earlier conversation. Nothing new is
-      // created or sent: no lead, no delivery, no CRM job, no follow-up campaign. The
-      // conversation and the engagement record are kept.
-      const first = !st.duplicateOf?.told;
-      st.duplicateOf = {
-        leadId: lead.dedupe.matchedLeadId,
-        engagementId: lead.dedupe.engagementId,
-        told: true,
-      };
-      this.metrics.increment('chat.lead_dedupe.suppressed');
-      if (first) {
+    // Cross-conversation duplicate (docs/LEAD_DEDUPE.md): the store was already handed this
+    // request by an earlier conversation, so nothing new is created or sent — no lead, no
+    // delivery, no CRM job, no follow-up campaign. The customer-facing reply is EXACTLY what
+    // a newly queued lead gets (the same code below, same wording): a different sentence
+    // would tell anyone who types a phone number and e-mail whether that person already has
+    // a request at this store. The suppression detail is staff-only (Command Center).
+    const suppressed =
+      lead.dedupe?.outcome === 'suppressed' ? lead.dedupe : null;
+    if (suppressed) {
+      if (!st.duplicateOf) {
+        this.metrics.increment('chat.lead_dedupe.suppressed');
         void this.analytics.trackEvent(
           t.tenantId,
           t.locationId,
           'lead_duplicate_suppressed',
-          { reason: lead.dedupe.reason },
+          { reason: suppressed.reason },
           t.s.externalKey,
         );
-        const store = await this.prisma.tenant
-          .findUnique({ where: { id: t.tenantId }, select: { name: true } })
-          .catch(() => null);
-        // Truthful wording: the store already has the earlier request — never "on its way".
-        t.narration.push(
-          leadDuplicateLine(t.lang === 'es' ? 'es' : 'en', {
-            firstName: st.contact.firstName ?? '',
-            storeName: store?.name ?? null,
-          }),
-        );
-        if (sp && hasContact) {
-          sp.promised = true;
-          t.lockReply = true;
-        }
       }
-      return;
-    }
-    st.duplicateOf = undefined;
-    const isNewLead = !st.leadId;
-    st.leadId = lead.id;
+      st.duplicateOf = {
+        leadId: suppressed.matchedLeadId,
+        engagementId: suppressed.engagementId,
+      };
+    } else st.duplicateOf = undefined;
+    const isNewLead = !suppressed && !st.leadId;
+    if (!suppressed) st.leadId = lead.id;
     // Consent captured before the lead existed (lead form, text consent) is linked to it now.
-    await this.consent
-      .linkLead(t.tenantId, t.s.externalKey, lead.id)
-      .catch(() => undefined);
-    if (st.appointment?.id) {
+    // Nothing of this conversation is attached to another conversation's lead.
+    if (!suppressed)
+      await this.consent
+        .linkLead(t.tenantId, t.s.externalKey, lead.id)
+        .catch(() => undefined);
+    if (st.appointment?.id && !suppressed) {
       await this.prisma.appointment.updateMany({
         where: { id: st.appointment.id, tenantId: t.tenantId, leadId: null },
         data: { leadId: lead.id },
@@ -9313,12 +9299,16 @@ export class ChatOrchestrator {
         });
     }
     // CRM writeback is capability-gated and durable (outbox) — never a fake sync.
-    const routed = await this.crmSync.onLeadChanged(
-      t.tenantId,
-      t.locationId,
-      lead.id,
-      isNewLead ? 'lead.created' : 'lead.updated',
-    );
+    // A suppressed duplicate sends nothing. It is suppressed only while the matched lead's
+    // own delivery is in motion, so "queued" below is true of the customer's request.
+    const routed = suppressed
+      ? { queued: true, routes: [] as string[] }
+      : await this.crmSync.onLeadChanged(
+          t.tenantId,
+          t.locationId,
+          lead.id,
+          isNewLead ? 'lead.created' : 'lead.updated',
+        );
     // The lead exists and leadCapture is allowed (in production: a verified, live route).
     if (sp && hasContact) {
       sp.promised = true;

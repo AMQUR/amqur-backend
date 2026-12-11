@@ -13,6 +13,7 @@ import {
   DedupeFacts,
   DedupeIncoming,
   decideDedupe,
+  fullContactMatch,
   judgeCandidate,
   normalizeContact,
   parseDedupeFacts,
@@ -218,10 +219,11 @@ export class LeadDedupeService {
         where: { id: active.leadId, tenantId: p.tenantId },
         select: CANDIDATE_SELECT,
       });
+      const cand = row ? this.toCandidate(row) : null;
       const same =
-        !!row &&
-        judgeCandidate(inc, this.toCandidate(row), cfg, active.firstSeenAt) ===
-          'duplicate';
+        !!cand &&
+        fullContactMatch(inc, cand) &&
+        judgeCandidate(inc, cand, cfg, active.firstSeenAt) === 'duplicate';
       if (same) {
         await this.prisma.leadEngagement.update({
           where: { id: active.id },

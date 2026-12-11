@@ -192,15 +192,18 @@ export class DealerGroupsService {
         staleVehicles,
         syntheticVehicles,
       ] = await Promise.all([
-        this.prisma.conversation.count({ where: w }),
-        this.prisma.lead.count({ where: w }),
-        this.prisma.lead.count({ where: { ...w, stage: 'HOT' } }),
-        this.prisma.appointment.count({ where: w }),
+        this.prisma.conversation.count({ where: { ...w, isSynthetic: false } }),
+        this.prisma.lead.count({ where: { ...w, isSynthetic: false } }),
+        this.prisma.lead.count({
+          where: { ...w, stage: 'HOT', isSynthetic: false },
+        }),
+        this.prisma.appointment.count({ where: { ...w, isSynthetic: false } }),
         // A booking confirmed only by the labelled demo scheduler is not a confirmed
         // appointment: it never counts here (staff and real-provider confirmations do).
         this.prisma.appointment.count({
           where: {
             ...w,
+            isSynthetic: false,
             status: 'CONFIRMED',
             NOT: {
               providerReceipts: {
@@ -209,9 +212,9 @@ export class DealerGroupsService {
             },
           },
         }),
-        this.prisma.escalation.count({ where: w }),
+        this.prisma.escalation.count({ where: { ...w, isSynthetic: false } }),
         this.prisma.escalation.count({
-          where: { ...w, notifiedAt: { not: null } },
+          where: { ...w, notifiedAt: { not: null }, isSynthetic: false },
         }),
         this.prisma.priceQuoteRequest.count({ where: w }),
         this.prisma.tradeRequest.count({ where: w }),
@@ -232,12 +235,14 @@ export class DealerGroupsService {
         this.prisma.escalation.count({
           where: {
             tenantId: t.id,
+            isSynthetic: false,
             status: { in: ['OPEN', 'ACKNOWLEDGED'] },
           },
         }),
         this.prisma.analyticsEvent.findMany({
           where: {
             tenantId: t.id,
+            isSynthetic: false,
             eventType: 'ai.reply_feedback',
             occurredAt: { gte: since },
           },
@@ -337,11 +342,16 @@ export class DealerGroupsService {
       const [leads7d, confirmedAppts7d, openHandoffs, replyFeedbackEvents] =
         await Promise.all([
           this.prisma.lead.count({
-            where: { tenantId: t.id, createdAt: { gte: since7d } },
+            where: {
+              tenantId: t.id,
+              createdAt: { gte: since7d },
+              isSynthetic: false,
+            },
           }),
           this.prisma.appointment.count({
             where: {
               tenantId: t.id,
+              isSynthetic: false,
               status: 'CONFIRMED',
               createdAt: { gte: since7d },
               // demo-scheduler bookings are not confirmed appointments
@@ -355,12 +365,14 @@ export class DealerGroupsService {
           this.prisma.escalation.count({
             where: {
               tenantId: t.id,
+              isSynthetic: false,
               status: { in: ['OPEN', 'ACKNOWLEDGED'] },
             },
           }),
           this.prisma.analyticsEvent.findMany({
             where: {
               tenantId: t.id,
+              isSynthetic: false,
               eventType: 'ai.reply_feedback',
               occurredAt: { gte: since7d },
             },

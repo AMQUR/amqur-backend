@@ -27,21 +27,3 @@ export function leadHandoffLine(
     return `Thanks, ${o.firstName}. Your request is on its way to ${team}, and they'll follow up ${o.via === 'phone' ? 'by phone' : 'by email'}.`;
   return `Thanks, ${o.firstName}. I've saved your request for ${team}. I can't confirm it has reached them yet${o.phone ? `, so the surest way is to call ${o.phone}` : ''}.`;
 }
-
-/**
- * What a shopper is told when their submission matched a request the store was already handed
- * (cross-conversation duplicate, docs/LEAD_DEDUPE.md). Nothing new was sent, so it never says
- * a request is on its way: the store already has the earlier one and the details were added.
- */
-export function leadDuplicateLine(
-  lang: 'en' | 'es',
-  o: { firstName: string; storeName: string | null },
-): string {
-  const name = o.firstName ? `, ${o.firstName}` : '';
-  if (lang === 'es') {
-    const team = `El equipo${o.storeName ? ` de ${o.storeName}` : ''}`;
-    return `Gracias${name}. ${team} ya tiene su solicitud anterior, así que agregué estos detalles a esa solicitud en lugar de enviar una segunda.`;
-  }
-  const team = o.storeName ? `${o.storeName}'s team` : 'The team';
-  return `Thanks${name}. ${team} already has your earlier request, so I added these details to it instead of sending a second one.`;
-}

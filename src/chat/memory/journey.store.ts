@@ -141,7 +141,7 @@ export type JourneyState = {
   };
   leadId?: string;
   /** This conversation matched a lead another conversation created (docs/LEAD_DEDUPE.md). */
-  duplicateOf?: { leadId: string; engagementId: string; told?: boolean };
+  duplicateOf?: { leadId: string; engagementId: string };
   appointment?: {
     id: string;
     type: string;

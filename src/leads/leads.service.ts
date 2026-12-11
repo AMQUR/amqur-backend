@@ -451,9 +451,12 @@ export class LeadsService {
       });
       if (verdict.outcome === 'suppressed') {
         // Outcome 2: same person, store, department, vehicle and intent inside the window.
-        // No second lead and no second delivery; blanks on the existing lead are filled in
-        // (never overwritten), and the engagement row keeps what this conversation asked.
-        const matched = await this.fillBlanks(p.tenantId, verdict.leadId, data);
+        // No second lead and no second delivery. NOTHING from this conversation is written
+        // to the other conversation's lead: what was typed here is unverified, so it is kept
+        // only on the engagement row (snapshot + summary) for staff to review.
+        const matched = await this.prisma.lead.findFirstOrThrow({
+          where: { id: verdict.leadId, tenantId: p.tenantId },
+        });
         return {
           ...matched,
           dedupe: {
@@ -492,45 +495,6 @@ export class LeadsService {
       await this.syncConversationAssignee(p.conversationId, assignedUserId);
     }
     return created;
-  }
-
-  /** Add details the existing lead does not have yet. Never overwrites a stored value. */
-  private async fillBlanks(
-    tenantId: string,
-    leadId: string,
-    incoming: Record<string, unknown>,
-  ): Promise<Lead> {
-    const lead = await this.prisma.lead.findFirstOrThrow({
-      where: { id: leadId, tenantId },
-    });
-    const fillable = [
-      'lastName',
-      'zipCode',
-      'budget',
-      'desiredPayment',
-      'financingNeeded',
-      'leaseVsPurchase',
-      'tradeInInterest',
-      'purchaseTimeline',
-      'languagePreference',
-    ] as const;
-    const patch: Record<string, unknown> = {};
-    for (const k of fillable) {
-      const cur = (lead as Record<string, unknown>)[k];
-      const next = incoming[k];
-      if (
-        (cur === null || cur === undefined || cur === '') &&
-        next !== undefined &&
-        next !== null &&
-        next !== ''
-      )
-        patch[k] = next;
-    }
-    if (!Object.keys(patch).length) return lead;
-    return this.prisma.lead.update({
-      where: { id: lead.id },
-      data: patch as Prisma.LeadUpdateInput,
-    });
   }
 
   /**
