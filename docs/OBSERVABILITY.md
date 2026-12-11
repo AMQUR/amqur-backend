@@ -83,10 +83,16 @@ Monitors and smoke tests are excluded from the ops overview and the lead funnel 
 `Conversation.state.synthetic === true` or `AnalyticsEvent.properties.synthetic === true`. Pass
 `?includeSynthetic=true` to `GET /api/ops/overview` or the funnel endpoint to count them; responses carry
 `syntheticExcluded`. Cost: one indexed conversation lookup per request (capped at 2000 ids), no new index.
-**Write side pending:** nothing sets the marker yet — the chat entry point must stamp it for synthetic
-callers before this filter removes anything.
+A valid test-run token stamps `isSynthetic` at creation. Heuristics do not. Staff classification is audited.
 
 ## CRM Workforce stuck actions
 
 The worker moves actions left in `EXECUTING` longer than `CRM_WORKFORCE_EXECUTING_LEASE_MS`
 (default 600000, minimum 120000) to `UNCERTAIN`; the existing reconcile reads back before any resend.
+
+## Closure surfaces (PR #70, not production until `deploy.yml` approves it)
+
+- `GET /api/ops/alerts` is the internal alert center. It works with no external webhook. `GET /api/ops/alerts/watchdog-health` is `SUPER_ADMIN` only. Manager and staff tokens must carry a location id.
+- Outbound alert webhooks use `safe-webhook`: HTTPS, no redirects, and a wall-clock deadline for the whole attempt.
+- `POST /api/webhooks/resend` applies signed provider events. Provider `ACCEPTED` is not dealership receipt and is not Tekion ingestion.
+- Watchdog also raises `lead_delivery.destination_needs_review`, `escalation.sla_breached`, `escalation.notification_failed`, and `escalation.no_verified_recipient`.

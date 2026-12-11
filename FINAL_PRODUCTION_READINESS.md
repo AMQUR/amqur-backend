@@ -1,10 +1,12 @@
 # AMQUR — Final Production Readiness
 
-As of 2026-12-10. This file records what is live, what is verified, what is built but not
-released, and what still depends on someone outside engineering. Statuses use the project's
-vocabulary: `LIVE VERIFIED`, `SANDBOX VERIFIED`, `DEMO`, `BLOCKED`, `NOT TESTED`.
+As of 2026-12-11. Production is still the 2026-12-10 release. PR #70
+(`feat/closure-integration`) holds the six closure workstreams and is not production
+until CI is green and an owner approves `deploy.yml`. Statuses: `LIVE VERIFIED`,
+`SANDBOX VERIFIED`, `DEMO`, `BLOCKED`, `NOT TESTED`.
 
-It is not a 100/100 claim. The scores below say why.
+The score table below is the 2026-12-10 baseline. Do not read it as the PR #70 score.
+The release note at the end of this file is the current one.
 
 ## 1. Scores
 
@@ -144,3 +146,11 @@ Each needs an account owner or vendor; none can be completed from the codebase.
   deployment record.
 - Inventory rollback is per tenant: set `featureFlags.inventory` to `false`.
 - Do not change the vAuto worker variables without telling whoever owns the feed work.
+
+## 10. PR #70 (2026-12-11) — not released
+
+Integrated on `feat/closure-integration`: client configuration, test-traffic markers, lead dedupe (phone and email both required), Resend webhook lifecycle, escalation queue, internal alerts, field-level inventory reconciliation, Tekion connector contract. Command Center pages: Clients, Alert center, Inventory reconciliation, delivery diagnostics on Lead deliveries.
+
+Production remains `acb6214` (API deployment `ec171eb2`, worker `a8f5d279`) until this pull request merges and an owner approves production. Widget production remains `0d72b6a` on `feat/amqur-unified-sales-desk`. This pull request does not change the widget.
+
+`ServiceInquiry` is in the schema and migration. No chat or staff writer calls it yet. Service requests continue through the existing appointment record, which stays `REQUESTED` until a person confirms.

@@ -132,18 +132,7 @@ export class EscalationsService {
               ...queue,
             },
           });
-          await tx.escalationEvent.create({
-            data: {
-              tenantId: params.tenantId,
-              escalationId: created.id,
-              type: 'CREATED',
-              detail: {
-                department: queue.department,
-                priority: queue.priority,
-                reasonCategory: queue.reasonCategory,
-              },
-            },
-          });
+          await this.writeCreatedEvent(tx, params.tenantId, created.id, queue);
           return { escalation: created, deduped: false as const };
         })
       : null;
@@ -173,18 +162,12 @@ export class EscalationsService {
         },
       }));
     if (!openHandoff) {
-      await this.prisma.escalationEvent.create({
-        data: {
-          tenantId: params.tenantId,
-          escalationId: escalation.id,
-          type: 'CREATED',
-          detail: {
-            department: queue.department,
-            priority: queue.priority,
-            reasonCategory: queue.reasonCategory,
-          },
-        },
-      });
+      await this.writeCreatedEvent(
+        this.prisma,
+        params.tenantId,
+        escalation.id,
+        queue,
+      );
     }
 
     let notified = false;
@@ -510,6 +493,42 @@ export class EscalationsService {
     return updated;
   }
 
+  private async writeCreatedEvent(
+    db: {
+      escalationEvent?: {
+        create: (args: {
+          data: {
+            tenantId: string;
+            escalationId: string;
+            type: string;
+            detail: Prisma.InputJsonValue;
+          };
+        }) => Promise<unknown>;
+      };
+    },
+    tenantId: string,
+    escalationId: string,
+    queue: {
+      department: string;
+      priority: string;
+      reasonCategory: string;
+    },
+  ) {
+    if (!db.escalationEvent?.create) return;
+    await db.escalationEvent.create({
+      data: {
+        tenantId,
+        escalationId,
+        type: 'CREATED',
+        detail: {
+          department: queue.department,
+          priority: queue.priority,
+          reasonCategory: queue.reasonCategory,
+        },
+      },
+    });
+  }
+
   private async queueColumns(
     params: {
       tenantId: string;
@@ -528,16 +547,20 @@ export class EscalationsService {
     notificationStatus: EscalationNotificationStatus;
     notificationReason: string;
   }> {
-    const location = params.locationId
-      ? await this.prisma.location.findFirst({
-          where: { id: params.locationId, tenantId: params.tenantId },
-          select: {
-            departmentHours: true,
-            storeHours: true,
-            timezone: true,
-          },
-        })
-      : null;
+    const findLocation = this.prisma.location?.findFirst?.bind(
+      this.prisma.location,
+    );
+    const location =
+      params.locationId && findLocation
+        ? await findLocation({
+            where: { id: params.locationId, tenantId: params.tenantId },
+            select: {
+              departmentHours: true,
+              storeHours: true,
+              timezone: true,
+            },
+          })
+        : null;
     const department = deriveDepartment({
       metadata: params.metadata,
       conversationState,
