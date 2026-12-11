@@ -208,6 +208,8 @@ export class OpsWatchdogService {
       () => this.deliveryFailures(scope, now),
       () => this.acceptedNotDelivered(scope, now, cfg),
       () => this.monitorUnavailable(now),
+      // closure-delivery: a destination the mail provider reported as bouncing / complaining.
+      () => this.destinationsNeedingReview(scope),
       () => this.outboxDead(scope, now),
       () => this.unnotifiedEscalations(scope, now, cfg),
       async () =>
@@ -357,6 +359,53 @@ export class OpsWatchdogService {
         oldestAgeMinutes: ageMin(g._min.acceptedAt, now),
       },
     }));
+  }
+
+  /**
+   * closure-delivery: lead destinations flagged `needsReview` after a hard bounce or a spam
+   * complaint. The route keeps sending; someone has to look at the address.
+   */
+  private async destinationsNeedingReview(
+    scope: WatchdogScope,
+  ): Promise<OpsCondition[]> {
+    const groups = await this.prisma.leadDeliveryRoute.groupBy({
+      by: ['tenantId'],
+      where: { ...this.where(scope), needsReview: true },
+      _count: { _all: true },
+      _max: { needsReviewAt: true },
+    });
+    if (!groups.length) return [];
+    const sample = await this.prisma.leadDeliveryRoute.findMany({
+      where: { ...this.where(scope), needsReview: true },
+      orderBy: { needsReviewAt: 'desc' },
+      take: 60,
+      select: { id: true, tenantId: true, needsReviewReason: true },
+    });
+    return groups.map((g) => {
+      const mine = sample.filter((r) => r.tenantId === g.tenantId);
+      return {
+        code: 'lead_delivery.destination_needs_review',
+        severity: 'critical' as const,
+        tenantId: g.tenantId,
+        tenantSlug: null,
+        subject: null,
+        summary:
+          'A lead destination bounced or was reported as spam by its mailbox. Leads sent there may not be arriving; the destination needs review.',
+        context: {
+          count: g._count._all,
+          routeIds: mine
+            .slice(0, SAMPLE_IDS)
+            .map((r) => r.id)
+            .join(','),
+          reasons: [
+            ...new Set(mine.map((r) => r.needsReviewReason ?? 'unknown')),
+          ]
+            .sort()
+            .join(','),
+        },
+        ...(g._max.needsReviewAt ? { newestAt: g._max.needsReviewAt } : {}),
+      };
+    });
   }
 
   /** The delivery monitor said its key cannot read message status. */

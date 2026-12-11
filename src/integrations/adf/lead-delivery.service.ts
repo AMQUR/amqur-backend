@@ -76,7 +76,15 @@ import { HANDSET_CONSENT_SOURCES } from '../../messaging/handset-opt-out';
 import { SandboxSinkTransport } from './transports/sandbox-sink.transport';
 import { redactForLog } from '../../common/security/sensitive-data';
 import { SmtpLeadTransport } from './transports/smtp.transport';
-import { ResendLeadTransport } from './transports/resend.transport';
+import {
+  ResendLeadTransport,
+  resendEmailIdFromStatus,
+} from './transports/resend.transport';
+import {
+  PROVIDER_RETRY_CAP,
+  providerRetryDelayMs,
+  ProviderSignal,
+} from './provider-events';
 
 export const LEAD_DELIVERY_TOPIC = 'lead.delivery.adf';
 /**
@@ -124,6 +132,18 @@ export type EnqueueResult =
 
 export type ReconcileResult = 'CRM_PARSED' | 'CRM_MATCHED' | 'CRM_REJECTED';
 
+/** Where a history row's evidence came from. */
+export type DeliveryEventSource = 'webhook' | 'poll' | 'system' | 'staff';
+/**
+ * What one provider signal did to a delivery:
+ *  - applied: the row moved;        - noop: already there / nothing to change;
+ *  - ignored: contradicts a later state (out of order) — never a downgrade;
+ *  - pending: the row is not ready for it yet (acceptance not recorded) — try again later.
+ */
+export type ProviderSignalOutcome = 'applied' | 'noop' | 'ignored' | 'pending';
+/** `lastErrorCode` of a delivery dead-lettered after the automatic provider retries ran out. */
+export const PROVIDER_RETRY_CAP_CODE = 'provider_retry_cap';
+
 /** Staff-safe projection: no destination address, no customer contact data. */
 const DELIVERY_SELECT = {
   id: true,
@@ -141,6 +161,8 @@ const DELIVERY_SELECT = {
   providerName: true,
   providerMessageId: true,
   providerRawStatus: true,
+  providerFailureReason: true,
+  providerRetryCount: true,
   crmRecordRef: true,
   payloadSha256: true,
   payloadBytes: true,
@@ -408,6 +430,9 @@ export class LeadDeliveryService implements OnModuleInit {
       actor?: string;
       /** Extra CAS predicate (e.g. stale-SENT reclaim). */
       where?: Prisma.LeadDeliveryWhereInput;
+      /** Evidence source for the history row (default: staff when a person acted, else system). */
+      source?: DeliveryEventSource;
+      providerEventId?: string;
     } = {},
   ): Promise<boolean> {
     const res = transitionDelivery(d.status, to, evidence);
@@ -440,6 +465,10 @@ export class LeadDeliveryService implements OnModuleInit {
         reasonCode: opts.reasonCode ?? evidence.kind,
         evidence: evidence as unknown as Prisma.InputJsonValue,
         actor: opts.actor ?? 'system',
+        source:
+          opts.source ??
+          (opts.actor && opts.actor !== 'system' ? 'staff' : 'system'),
+        providerEventId: opts.providerEventId ?? null,
       },
     });
     this.metrics.increment(`adf.delivery.${to.toLowerCase()}`);
@@ -950,6 +979,11 @@ export class LeadDeliveryService implements OnModuleInit {
             xml,
             format: route.format,
             date: new Date(),
+            // The provider accepted this delivery before and it is being sent again (provider
+            // failure → retry / replay): a new idempotency key, or nothing would be sent.
+            resendSeq: d.providerEmailId
+              ? `${d.providerRetryCount}.${d.replayCount}`
+              : null,
           },
           { live },
         ),
@@ -1061,6 +1095,9 @@ export class LeadDeliveryService implements OnModuleInit {
       providerMessageId: receipt.providerMessageId,
       providerRawStatus: receipt.rawStatus,
       acceptedAt: receipt.at,
+      // Lookup key for provider webhooks; a fresh acceptance clears an earlier provider failure.
+      providerEmailId: resendEmailIdFromStatus(receipt.rawStatus),
+      providerFailureReason: null,
     };
     const evidence = {
       providerName: receipt.providerName,
@@ -1203,6 +1240,8 @@ export class LeadDeliveryService implements OnModuleInit {
             reasonCode: true,
             evidence: true,
             actor: true,
+            source: true,
+            providerEventId: true,
             createdAt: true,
           },
         },
@@ -1243,6 +1282,7 @@ export class LeadDeliveryService implements OnModuleInit {
   private async rearmOutbox(
     tx: Prisma.TransactionClient,
     d: LeadDelivery,
+    opts: { notBefore?: Date; keySuffix?: string } = {},
   ): Promise<void> {
     const rearmed = d.outboxEventId
       ? await tx.outboxEvent.updateMany({
@@ -1254,7 +1294,7 @@ export class LeadDeliveryService implements OnModuleInit {
           data: {
             status: OutboxStatus.PENDING,
             attempts: 0,
-            nextAttemptAt: new Date(),
+            nextAttemptAt: opts.notBefore ?? new Date(),
             lastError: null,
           },
         })
@@ -1270,9 +1310,13 @@ export class LeadDeliveryService implements OnModuleInit {
       const ev = await this.outbox.enqueue({
         tenantId: d.tenantId,
         topic: LEAD_DELIVERY_TOPIC,
-        idempotencyKey: `${d.idempotencyKey}:replay:${d.replayCount + 1}`,
+        idempotencyKey:
+          opts.keySuffix !== undefined
+            ? `${d.idempotencyKey}:${opts.keySuffix}`
+            : `${d.idempotencyKey}:replay:${d.replayCount + 1}`,
         payload: { deliveryId: d.id },
         tx,
+        ...(opts.notBefore ? { availableAt: opts.notBefore } : {}),
       });
       await tx.leadDelivery.update({
         where: { id: d.id },
@@ -1370,9 +1414,9 @@ export class LeadDeliveryService implements OnModuleInit {
   }
 
   /**
-   * Record what the mail provider later reported for an ACCEPTED delivery: delivered to the
-   * recipient's mail server, or bounced/failed. Neither says anything about the CRM. Returns
-   * false when the row had already moved on.
+   * Status-poll entry point (kept for the delivery monitor): what the provider's last event
+   * says about an ACCEPTED delivery. Goes through the SAME path as a signed webhook event —
+   * see recordProviderSignal. Returns false when nothing changed.
    */
   async recordProviderOutcome(
     d: Pick<LeadDelivery, 'id' | 'tenantId' | 'status'>,
@@ -1380,31 +1424,186 @@ export class LeadDeliveryService implements OnModuleInit {
     providerEventId: string,
     rawStatus: string,
   ): Promise<boolean> {
-    const moved =
+    // The provider documents `bounced` as a permanent rejection: a hard bounce.
+    const s: ProviderSignal =
       outcome === 'delivered'
-        ? await this.apply(
-            this.prisma,
-            d,
-            'DELIVERED',
-            { kind: 'provider_delivery_callback', providerEventId },
-            { data: { providerRawStatus: sanitizeProviderStatus(rawStatus) } },
-          )
-        : await this.apply(
-            this.prisma,
-            d,
-            'DEAD',
-            { kind: 'provider_bounce', providerEventId },
-            {
-              reasonCode: 'provider_bounce',
-              data: {
-                providerRawStatus: sanitizeProviderStatus(rawStatus),
-                lastErrorCode: 'provider_bounce',
-                lastErrorAt: new Date(),
-              },
-            },
-          );
-    if (moved) this.metrics.increment(`adf.delivery.provider_${outcome}`);
-    return moved;
+        ? { kind: 'delivered' }
+        : {
+            kind: 'failed',
+            reason: 'hard_bounce',
+            retryable: false,
+            detailCode: 'bounced',
+          };
+    const res = await this.recordProviderSignal(d, s, {
+      source: 'poll',
+      providerEventId,
+      rawStatus,
+    });
+    return res === 'applied';
+  }
+
+  /**
+   * The ONE place provider evidence (signed webhook or status poll) changes a delivery.
+   *  - delivered → DELIVERED (`deliveredAt` = when the provider says it happened). That is the
+   *    recipient's MAIL SERVER, not a mailbox read and not a CRM record;
+   *  - failed → FAILED with a typed reason. A hard bounce or complaint flags the route's
+   *    destination `needsReview` (it is NOT disabled). A soft bounce is re-queued through the
+   *    outbox with backoff, at most PROVIDER_RETRY_CAP times, then DEAD;
+   *  - delayed → a history note only (the provider is still trying; nothing is re-sent);
+   *  - sent → nothing (ACCEPTED is already recorded from the send response).
+   * Monotonic: an event that is older than the row's state never downgrades it.
+   */
+  async recordProviderSignal(
+    ref: Pick<LeadDelivery, 'id' | 'tenantId'>,
+    signal: ProviderSignal,
+    meta: {
+      source: 'webhook' | 'poll';
+      providerEventId: string;
+      at?: Date | null;
+      rawStatus?: string;
+    },
+  ): Promise<ProviderSignalOutcome> {
+    if (signal.kind === 'sent') return 'noop';
+    const d = await this.prisma.leadDelivery.findFirst({
+      where: { id: ref.id, tenantId: ref.tenantId },
+    });
+    if (!d) return 'ignored';
+    // Acceptance is not recorded yet (the event raced the send response): come back later.
+    if (d.status === 'QUEUED' || d.status === 'SENT') return 'pending';
+    const history = {
+      source: meta.source,
+      providerEventId: meta.providerEventId,
+    };
+    const rawStatus = meta.rawStatus
+      ? { providerRawStatus: sanitizeProviderStatus(meta.rawStatus) }
+      : {};
+
+    if (signal.kind === 'delayed') {
+      if (d.status !== 'ACCEPTED') return 'noop';
+      await this.prisma.leadDeliveryEvent.create({
+        data: {
+          tenantId: d.tenantId,
+          deliveryId: d.id,
+          fromStatus: d.status,
+          toStatus: d.status,
+          reasonCode: 'provider_delivery_delayed',
+          evidence: { kind: 'provider_delivery_delayed' },
+          ...history,
+        },
+      });
+      this.metrics.increment('adf.delivery.provider_delayed');
+      return 'noop';
+    }
+
+    if (signal.kind === 'delivered') {
+      const evidence: DeliveryEvidence = {
+        kind: 'provider_delivery_callback',
+        providerEventId: meta.providerEventId,
+      };
+      const res = transitionDelivery(d.status, 'DELIVERED', evidence);
+      if (!res.ok) return 'ignored';
+      if (res.noop) return 'noop';
+      const moved = await this.apply(this.prisma, d, 'DELIVERED', evidence, {
+        ...history,
+        data: { ...rawStatus, ...(meta.at ? { deliveredAt: meta.at } : {}) },
+      });
+      if (!moved) return 'pending';
+      this.metrics.increment('adf.delivery.provider_delivered');
+      return 'applied';
+    }
+
+    const evidence: DeliveryEvidence = {
+      kind: 'provider_failure',
+      providerEventId: meta.providerEventId,
+      reason: signal.reason,
+      retryable: signal.retryable,
+    };
+    const res = transitionDelivery(d.status, 'FAILED', evidence);
+    if (!res.ok) return 'ignored';
+    if (res.noop) return 'noop';
+    const errorCode = `provider_${signal.reason}`;
+    const flagRoute =
+      signal.reason === 'hard_bounce' || signal.reason === 'complaint';
+    const retryNumber = d.providerRetryCount + 1;
+    let final: 'failed' | 'requeued' | 'dead' = 'failed';
+    const moved = await this.prisma.$transaction(async (tx) => {
+      const failed = await this.apply(tx, d, 'FAILED', evidence, {
+        ...history,
+        reasonCode: signal.detailCode
+          ? `${errorCode}:${signal.detailCode}`
+          : errorCode,
+        data: {
+          ...rawStatus,
+          providerFailureReason: signal.reason,
+          lastErrorCode: errorCode,
+          lastErrorAt: new Date(),
+        },
+      });
+      if (!failed) return false;
+      if (flagRoute && d.routeId)
+        // Same tenant, same destination the message actually went to: a route that has since
+        // been pointed elsewhere is not flagged for the old address.
+        await tx.leadDeliveryRoute.updateMany({
+          where: {
+            id: d.routeId,
+            tenantId: d.tenantId,
+            ...(d.destinationFingerprint
+              ? { destinationFingerprint: d.destinationFingerprint }
+              : {}),
+          },
+          data: {
+            needsReview: true,
+            needsReviewAt: new Date(),
+            needsReviewReason: signal.reason,
+          },
+        });
+      if (!signal.retryable) return true;
+      const now: Pick<LeadDelivery, 'id' | 'tenantId' | 'status'> = {
+        id: d.id,
+        tenantId: d.tenantId,
+        status: 'FAILED',
+      };
+      if (retryNumber > PROVIDER_RETRY_CAP) {
+        await this.apply(
+          tx,
+          now,
+          'DEAD',
+          { kind: 'attempts_exhausted', code: PROVIDER_RETRY_CAP_CODE },
+          {
+            source: 'system',
+            reasonCode: PROVIDER_RETRY_CAP_CODE,
+            data: { lastErrorCode: PROVIDER_RETRY_CAP_CODE },
+          },
+        );
+        final = 'dead';
+        return true;
+      }
+      const requeued = await this.apply(
+        tx,
+        now,
+        'QUEUED',
+        { kind: 'provider_retry', reason: signal.reason, attempt: retryNumber },
+        {
+          source: 'system',
+          reasonCode: 'provider_retry',
+          data: { providerRetryCount: { increment: 1 } },
+        },
+      );
+      if (requeued) {
+        await this.rearmOutbox(tx, d, {
+          notBefore: new Date(Date.now() + providerRetryDelayMs(retryNumber)),
+          keySuffix: `provider-retry:${retryNumber}`,
+        });
+        final = 'requeued';
+      }
+      return true;
+    });
+    if (!moved) return 'pending';
+    this.metrics.increment(`adf.delivery.provider_${signal.reason}`);
+    this.logger.warn(
+      `lead delivery ${d.id} provider failure reason=${signal.reason} source=${meta.source} outcome=${final}`,
+    );
+    return 'applied';
   }
 
   @Cron(CronExpression.EVERY_5_MINUTES)

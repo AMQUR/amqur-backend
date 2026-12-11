@@ -44,6 +44,9 @@ export const ROUTE_PUBLIC_SELECT = {
   productionEnabledAt: true,
   productionEnabledBy: true,
   appointmentUpdates: true,
+  needsReview: true,
+  needsReviewAt: true,
+  needsReviewReason: true,
   createdAt: true,
   updatedAt: true,
 } as const;

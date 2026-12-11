@@ -17,6 +17,8 @@ export type OutboundLeadMessage = {
   xml: string;
   format: LeadMessageFormat;
   date: Date;
+  /** Re-send discriminator after an earlier provider acceptance (see resendIdempotencyKey). */
+  resendSeq?: string | null;
 };
 
 /** Typed receipt. `accepted` means the transport acknowledged — NOT delivered, NOT in a CRM. */

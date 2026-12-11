@@ -28,6 +28,11 @@ import { SandboxSinkTransport } from './adf/transports/sandbox-sink.transport';
 import { SmtpLeadTransport } from './adf/transports/smtp.transport';
 import { ResendLeadTransport } from './adf/transports/resend.transport';
 import { ResendDeliveryMonitorService } from './adf/resend-delivery-monitor.service';
+// closure-delivery: signed provider webhook + delivery diagnostics
+import { ResendWebhookController } from './adf/resend-webhook.controller';
+import { ResendWebhookService } from './adf/resend-webhook.service';
+import { DeliveryDiagnosticsController } from './adf/delivery-diagnostics.controller';
+import { DeliveryDiagnosticsService } from './adf/delivery-diagnostics.service';
 
 @Module({
   imports: [
@@ -40,6 +45,8 @@ import { ResendDeliveryMonitorService } from './adf/resend-delivery-monitor.serv
     IntegrationsHealthController,
     MetaLeadsWebhookController,
     LeadDeliveryOpsController,
+    ResendWebhookController,
+    DeliveryDiagnosticsController,
   ],
   providers: [
     SecretVaultService,
@@ -64,6 +71,8 @@ import { ResendDeliveryMonitorService } from './adf/resend-delivery-monitor.serv
     LeadDeliveryService,
     LeadAppointmentUpdateService,
     CrmSyncService,
+    ResendWebhookService,
+    DeliveryDiagnosticsService,
   ],
   exports: [
     SecretVaultService,
