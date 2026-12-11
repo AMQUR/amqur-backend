@@ -63,6 +63,7 @@ async function bootstrap() {
       'Origin',
       'X-Requested-With',
       'X-Request-Id',
+      'X-AMQUR-Test-Run',
     ],
     exposedHeaders: ['X-Request-Id'],
   });

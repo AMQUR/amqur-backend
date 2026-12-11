@@ -3,16 +3,27 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { FeatureFlagsService } from '../feature-flags/feature-flags.service';
-import { LeadStage, LeadStatus, Prisma } from '@prisma/client';
+import { Lead, LeadStage, LeadStatus, Prisma } from '@prisma/client';
 import {
   normalizeEmail,
   normalizePhone,
   pickUniqueMatch,
 } from './contact-identity';
 import { assignableStaffWhere, resolveNewLeadAssignee } from './round-robin';
+import { LeadDedupeService } from './lead-dedupe.service';
+import type { DedupeFacts } from './lead-dedupe';
+
+/** Set on the returned lead when the submission was a suppressed cross-conversation duplicate. */
+export type LeadDedupeOutcome = {
+  outcome: 'suppressed';
+  engagementId: string;
+  matchedLeadId: string;
+  reason: string;
+};
 
 @Injectable()
 export class LeadsService {
@@ -20,7 +31,24 @@ export class LeadsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly flags: FeatureFlagsService,
+    @Optional() private readonly dedupe?: LeadDedupeService,
   ) {}
+
+  /** The conversation's own test-traffic flag — a lead inherits it (docs/TEST_TRAFFIC.md). */
+  private async trafficOf(
+    tenantId: string,
+    conversationId: string | null | undefined,
+  ): Promise<{ isSynthetic: boolean; testRunId: string | null }> {
+    if (!conversationId) return { isSynthetic: false, testRunId: null };
+    const conv = await this.prisma.conversation.findFirst({
+      where: { id: conversationId, tenantId },
+      select: { isSynthetic: true, testRunId: true },
+    });
+    return {
+      isSynthetic: conv?.isSynthetic === true,
+      testRunId: conv?.testRunId ?? null,
+    };
+  }
 
   /** Manual assign / unassign — validated against tenant + lead rooftop; audited. */
   async assignManual(
@@ -262,6 +290,7 @@ export class LeadsService {
       });
     }
 
+    const traffic = await this.trafficOf(params.tenantId, conversationDbId);
     const flags = await this.flags.resolve(params.tenantId, params.locationId);
     const assignedUserId = await resolveNewLeadAssignee(this.prisma, flags, {
       tenantId: params.tenantId,
@@ -285,6 +314,9 @@ export class LeadsService {
         source: 'widget',
         status: LeadStatus.OPEN,
         assignedUserId,
+        ...(traffic.isSynthetic
+          ? { isSynthetic: true, testRunId: traffic.testRunId }
+          : {}),
       },
     });
     if (assignedUserId) {
@@ -327,7 +359,9 @@ export class LeadsService {
     scoreReasons: unknown;
     scoreVersion: string;
     nextBestAction?: string;
-  }) {
+    /** Cross-conversation dedupe inputs (docs/LEAD_DEDUPE.md). Absent ⇒ no dedupe. */
+    dedupe?: { facts: DedupeFacts; summary: string };
+  }): Promise<Lead & { dedupe?: LeadDedupeOutcome }> {
     const stage = {
       cold: LeadStage.COLD,
       warm: LeadStage.WARM,
@@ -365,6 +399,9 @@ export class LeadsService {
       scoreReasons: p.scoreReasons as Prisma.InputJsonValue,
       scoreVersion: p.scoreVersion,
       nextBestAction: set(p.nextBestAction),
+      ...(p.dedupe
+        ? { dedupeFacts: p.dedupe.facts as unknown as Prisma.InputJsonValue }
+        : {}),
     };
     const status = resolveLeadStatus({
       score: p.score,
@@ -396,6 +433,39 @@ export class LeadsService {
         data: { ...data, status: nextStatus },
       });
     }
+    const traffic = await this.trafficOf(p.tenantId, p.conversationId);
+    // Outcome 1 (a retry of the same conversation) never reaches this point: it updated the
+    // conversation's own lead above. From here the conversation has no lead of its own.
+    let hint: { kind: string; leadId: string } | undefined;
+    if (this.dedupe && p.dedupe) {
+      const verdict = await this.dedupe.evaluate({
+        tenantId: p.tenantId,
+        locationId: p.locationId ?? null,
+        conversationId: p.conversationId,
+        phone: p.phone,
+        email: p.email,
+        facts: p.dedupe.facts,
+        isSynthetic: traffic.isSynthetic,
+        summary: p.dedupe.summary,
+        snapshot: { ...data, source: p.source ?? 'widget', status },
+      });
+      if (verdict.outcome === 'suppressed') {
+        // Outcome 2: same person, store, department, vehicle and intent inside the window.
+        // No second lead and no second delivery; blanks on the existing lead are filled in
+        // (never overwritten), and the engagement row keeps what this conversation asked.
+        const matched = await this.fillBlanks(p.tenantId, verdict.leadId, data);
+        return {
+          ...matched,
+          dedupe: {
+            outcome: 'suppressed',
+            engagementId: verdict.engagementId,
+            matchedLeadId: verdict.matchedLeadId,
+            reason: verdict.reason,
+          },
+        };
+      }
+      hint = verdict.hint;
+    }
     const flags = await this.flags.resolve(p.tenantId, p.locationId);
     const assignedUserId = await resolveNewLeadAssignee(this.prisma, flags, {
       tenantId: p.tenantId,
@@ -410,12 +480,142 @@ export class LeadsService {
         source: p.source ?? 'widget',
         status,
         assignedUserId,
+        ...(traffic.isSynthetic
+          ? { isSynthetic: true, testRunId: traffic.testRunId }
+          : {}),
+        ...(hint
+          ? { possibleDuplicateOfId: hint.leadId, duplicateHint: hint.kind }
+          : {}),
       },
     });
     if (assignedUserId) {
       await this.syncConversationAssignee(p.conversationId, assignedUserId);
     }
     return created;
+  }
+
+  /** Add details the existing lead does not have yet. Never overwrites a stored value. */
+  private async fillBlanks(
+    tenantId: string,
+    leadId: string,
+    incoming: Record<string, unknown>,
+  ): Promise<Lead> {
+    const lead = await this.prisma.lead.findFirstOrThrow({
+      where: { id: leadId, tenantId },
+    });
+    const fillable = [
+      'lastName',
+      'zipCode',
+      'budget',
+      'desiredPayment',
+      'financingNeeded',
+      'leaseVsPurchase',
+      'tradeInInterest',
+      'purchaseTimeline',
+      'languagePreference',
+    ] as const;
+    const patch: Record<string, unknown> = {};
+    for (const k of fillable) {
+      const cur = (lead as Record<string, unknown>)[k];
+      const next = incoming[k];
+      if (
+        (cur === null || cur === undefined || cur === '') &&
+        next !== undefined &&
+        next !== null &&
+        next !== ''
+      )
+        patch[k] = next;
+    }
+    if (!Object.keys(patch).length) return lead;
+    return this.prisma.lead.update({
+      where: { id: lead.id },
+      data: patch as Prisma.LeadUpdateInput,
+    });
+  }
+
+  /**
+   * Admin override of a suppressed duplicate: the engagement's conversation gets its own lead,
+   * built from what that conversation submitted. The caller decides whether to deliver it.
+   */
+  async createFromEngagement(
+    e: {
+      id: string;
+      tenantId: string;
+      locationId: string | null;
+      leadId: string;
+      conversationId: string;
+      snapshot: unknown;
+      isSynthetic: boolean;
+    },
+    resolution: 'DELIVER_ANYWAY' | 'SPLIT',
+  ): Promise<Lead> {
+    const snap =
+      e.snapshot && typeof e.snapshot === 'object'
+        ? (e.snapshot as Record<string, unknown>)
+        : {};
+    const str = (k: string) =>
+      typeof snap[k] === 'string' && snap[k] ? snap[k] : undefined;
+    const num = (k: string) =>
+      typeof snap[k] === 'number' ? snap[k] : undefined;
+    const bool = (k: string) =>
+      typeof snap[k] === 'boolean' ? snap[k] : undefined;
+    const stage = (['COLD', 'WARM', 'HOT'] as const).find(
+      (x) => x === snap.stage,
+    );
+    const status = (['OPEN', 'CONTACTED', 'QUALIFIED'] as const).find(
+      (x) => x === snap.status,
+    );
+    const traffic = await this.trafficOf(e.tenantId, e.conversationId);
+    const flags = await this.flags.resolve(e.tenantId, e.locationId);
+    const assignedUserId = await resolveNewLeadAssignee(this.prisma, flags, {
+      tenantId: e.tenantId,
+      locationId: e.locationId,
+    });
+    return this.prisma.lead.create({
+      data: {
+        tenantId: e.tenantId,
+        locationId: e.locationId,
+        conversationId: e.conversationId,
+        firstName: str('firstName'),
+        lastName: str('lastName'),
+        phone: str('phone'),
+        email: str('email'),
+        interestedVin: str('interestedVin'),
+        interestedStock: str('interestedStock'),
+        zipCode: str('zipCode'),
+        budget: num('budget'),
+        desiredPayment: num('desiredPayment'),
+        financingNeeded: bool('financingNeeded'),
+        leaseVsPurchase: str('leaseVsPurchase'),
+        tradeInInterest: bool('tradeInInterest'),
+        purchaseTimeline: str('purchaseTimeline'),
+        languagePreference: str('languagePreference'),
+        preferredContact: str('preferredContact'),
+        consentToText: bool('consentToText') ?? false,
+        consentToEmail: bool('consentToEmail') ?? false,
+        utmSource: str('utmSource'),
+        utmMedium: str('utmMedium'),
+        utmCampaign: str('utmCampaign'),
+        score: num('score') ?? 0,
+        stage: stage ?? LeadStage.COLD,
+        scoreReasons: (snap.scoreReasons ?? undefined) as
+          | Prisma.InputJsonValue
+          | undefined,
+        scoreVersion: str('scoreVersion'),
+        nextBestAction: str('nextBestAction'),
+        dedupeFacts: (snap.dedupeFacts ?? undefined) as
+          | Prisma.InputJsonValue
+          | undefined,
+        source: str('source') ?? 'widget',
+        status: status ?? LeadStatus.OPEN,
+        assignedUserId,
+        possibleDuplicateOfId: e.leadId,
+        duplicateHint: `override:${resolution.toLowerCase()}`,
+        ...(traffic.isSynthetic || e.isSynthetic
+          ? { isSynthetic: true, testRunId: traffic.testRunId }
+          : {}),
+      },
+    });
   }
 
   /**

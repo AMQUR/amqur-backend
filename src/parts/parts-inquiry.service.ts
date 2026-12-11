@@ -1,3 +1,4 @@
+import { syntheticStamp } from '../test-traffic/traffic-context';
 import {
   BadRequestException,
   Injectable,
@@ -243,6 +244,7 @@ export class PartsInquiryService {
     if (open) return;
     await this.prisma.escalation.create({
       data: {
+        ...syntheticStamp(),
         tenantId: row.tenantId,
         locationId: row.locationId,
         conversationId: row.conversationId,

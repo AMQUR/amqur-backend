@@ -44,7 +44,16 @@ import {
 } from '../locations/store-hours.service';
 import { EscalationsService } from '../escalations/escalations.service';
 import { handoffReceiver } from '../escalations/handoff-receiver';
-import { leadHandoffLine } from './dialogue/lead-handoff-line';
+import { vehicleKeyOf } from '../leads/lead-dedupe';
+import type { DedupeFacts } from '../leads/lead-dedupe';
+import {
+  leadDuplicateLine,
+  leadHandoffLine,
+} from './dialogue/lead-handoff-line';
+import {
+  turnIsSynthetic,
+  withTrafficScope,
+} from '../test-traffic/traffic-context';
 import {
   conditionSplit,
   withInventoryCounts,
@@ -681,7 +690,18 @@ export class ChatOrchestrator {
 
   // ───────────────────────────────────────── entry
 
-  async handleMessage(input: {
+  /**
+   * Every turn runs inside a test-traffic scope (docs/TEST_TRAFFIC.md), whichever entry point
+   * called it, so rows written for a synthetic conversation are stamped as synthetic.
+   */
+  handleMessage(
+    input: Parameters<ChatOrchestrator['handleTurn']>[0],
+  ): Promise<ChatResponse> {
+    return withTrafficScope(() => this.handleTurn(input));
+  }
+
+  /** Internal: call handleMessage. Public only so its input type can be reused. */
+  async handleTurn(input: {
     message?: string;
     action?: string;
     vin?: string;
@@ -9083,6 +9103,60 @@ export class ChatOrchestrator {
     });
   }
 
+  /** What makes this request "the same request" across conversations (docs/LEAD_DEDUPE.md). */
+  private leadDedupeInput(t: Turn): { facts: DedupeFacts; summary: string } {
+    const st = t.st;
+    const department: DedupeFacts['department'] =
+      st.department === 'service'
+        ? 'SERVICE'
+        : st.department === 'parts'
+          ? 'PARTS'
+          : 'SALES';
+    const has = (s: string) => (st.signals as string[]).includes(s);
+    const intent =
+      department === 'SERVICE'
+        ? 'service'
+        : department === 'PARTS'
+          ? 'parts'
+          : has('test_drive_requested')
+            ? 'test_drive'
+            : has('appointment_requested')
+              ? 'appointment'
+              : has('hold_requested')
+                ? 'hold'
+                : has('purchase_ready')
+                  ? 'purchase'
+                  : has('trade_provided')
+                    ? 'trade'
+                    : has('finance_interest')
+                      ? 'finance'
+                      : has('handoff_requested') ||
+                          st.specialist?.reason === 'callback'
+                        ? 'callback'
+                        : 'general';
+    const vehicleKey = vehicleKeyOf({
+      vin: st.selectedVin ?? st.pageVehicle?.vin,
+      stock: st.selectedVin ? undefined : st.pageVehicle?.stock,
+      model: st.pageVehicle?.model ?? st.criteria.model,
+      year: st.pageVehicle?.year ?? st.criteria.year,
+    });
+    const a =
+      st.appointment && st.appointment.status !== 'CANCELLED'
+        ? st.appointment
+        : null;
+    // An explicit, specific ask (a day/time) is material new information.
+    const requestKey =
+      a && (a.requestedDate || a.requestedTime)
+        ? `appointment:${a.type}:${a.requestedDate ?? ''}T${a.requestedTime ?? ''}`
+        : null;
+    const vehicle = st.selectedLabel ?? vehicleKey ?? 'no vehicle';
+    return {
+      facts: { department, intent, vehicleKey, requestKey },
+      // No contact details: department, intent and the vehicle label only.
+      summary: `${department} · ${intent} · ${vehicle}`.slice(0, 300),
+    };
+  }
+
   private async syncLead(t: Turn) {
     const st = t.st;
     const hasContact = !!(
@@ -9170,7 +9244,45 @@ export class ChatOrchestrator {
       scoreReasons: score.reasons,
       scoreVersion: score.version,
       nextBestAction: score.nextBestAction,
+      dedupe: this.leadDedupeInput(t),
     });
+    if (lead.dedupe?.outcome === 'suppressed') {
+      // The store was already handed this request by an earlier conversation. Nothing new is
+      // created or sent: no lead, no delivery, no CRM job, no follow-up campaign. The
+      // conversation and the engagement record are kept.
+      const first = !st.duplicateOf?.told;
+      st.duplicateOf = {
+        leadId: lead.dedupe.matchedLeadId,
+        engagementId: lead.dedupe.engagementId,
+        told: true,
+      };
+      this.metrics.increment('chat.lead_dedupe.suppressed');
+      if (first) {
+        void this.analytics.trackEvent(
+          t.tenantId,
+          t.locationId,
+          'lead_duplicate_suppressed',
+          { reason: lead.dedupe.reason },
+          t.s.externalKey,
+        );
+        const store = await this.prisma.tenant
+          .findUnique({ where: { id: t.tenantId }, select: { name: true } })
+          .catch(() => null);
+        // Truthful wording: the store already has the earlier request — never "on its way".
+        t.narration.push(
+          leadDuplicateLine(t.lang === 'es' ? 'es' : 'en', {
+            firstName: st.contact.firstName ?? '',
+            storeName: store?.name ?? null,
+          }),
+        );
+        if (sp && hasContact) {
+          sp.promised = true;
+          t.lockReply = true;
+        }
+      }
+      return;
+    }
+    st.duplicateOf = undefined;
     const isNewLead = !st.leadId;
     st.leadId = lead.id;
     // Consent captured before the lead existed (lead form, text consent) is linked to it now.
@@ -9191,12 +9303,14 @@ export class ChatOrchestrator {
         { stage: score.stage },
         t.s.externalKey,
       );
-      await this.campaigns.onEvent({
-        tenantId: t.tenantId,
-        locationId: t.locationId,
-        trigger: 'lead.no_response',
-        subjectId: lead.id,
-      });
+      // Test traffic never enrols a customer follow-up.
+      if (!turnIsSynthetic())
+        await this.campaigns.onEvent({
+          tenantId: t.tenantId,
+          locationId: t.locationId,
+          trigger: 'lead.no_response',
+          subjectId: lead.id,
+        });
     }
     // CRM writeback is capability-gated and durable (outbox) — never a fake sync.
     const routed = await this.crmSync.onLeadChanged(

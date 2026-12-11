@@ -8,6 +8,10 @@ import { PrismaService } from '../prisma/prisma.service';
 import { EscalationStatus, EscalationUrgency, Prisma } from '@prisma/client';
 import axios from 'axios';
 import { OutboxService } from '../integrations/core/outbox.service';
+import {
+  syntheticStamp,
+  turnIsSynthetic,
+} from '../test-traffic/traffic-context';
 
 @Injectable()
 export class EscalationsService {
@@ -24,6 +28,8 @@ export class EscalationsService {
         tenantId,
         ...(locationId ? { locationId } : {}),
         status: { in: ['OPEN', 'ACKNOWLEDGED', 'IN_PROGRESS'] },
+        // Test-traffic handoffs are not work for staff.
+        isSynthetic: false,
       },
       orderBy: { createdAt: 'desc' },
       take: 100,
@@ -61,8 +67,17 @@ export class EscalationsService {
           externalKey: params.externalKey,
         },
       },
-      select: { id: true },
+      select: { id: true, isSynthetic: true, testRunId: true },
     });
+    // Test traffic (docs/TEST_TRAFFIC.md): the escalation is recorded, marked synthetic, and
+    // NEVER notifies staff — no webhook call and no notification job.
+    const synthetic = conv?.isSynthetic === true || turnIsSynthetic();
+    const stamp = synthetic
+      ? {
+          isSynthetic: true,
+          testRunId: conv?.testRunId ?? syntheticStamp().testRunId ?? null,
+        }
+      : {};
 
     // Duplicate prevention: one open logical handoff per conversation.
     const openHandoff = conv?.id
@@ -87,6 +102,7 @@ export class EscalationsService {
               urgency: params.urgency ?? EscalationUrgency.NORMAL,
               summary: params.summary,
               metadata: params.metadata,
+              ...stamp,
             },
           });
           return { escalation: created, deduped: false as const };
@@ -113,6 +129,7 @@ export class EscalationsService {
           urgency: params.urgency ?? EscalationUrgency.NORMAL,
           summary: params.summary,
           metadata: params.metadata,
+          ...stamp,
         },
       }));
 
@@ -131,7 +148,9 @@ export class EscalationsService {
       timestamp: new Date().toISOString(),
     };
 
-    if (webhook) {
+    if (synthetic) {
+      // Deliberately nothing: test traffic never reaches a person.
+    } else if (webhook) {
       try {
         await axios.post(webhook, notifyPayload, { timeout: 8_000 });
         notified = true;
@@ -184,6 +203,7 @@ export class EscalationsService {
         reason: params.reason,
         notified,
         queued,
+        ...(synthetic ? { synthetic: true } : {}),
       },
     });
 

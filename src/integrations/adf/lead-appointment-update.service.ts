@@ -559,6 +559,9 @@ export class LeadAppointmentUpdateService implements OnModuleInit {
       (appt.locationId ?? null) !== (delivery.locationId ?? null)
     )
       return this.block(u, delivery, 'lead_location_changed');
+    // Test traffic never sends an appointment update to a store's real destination.
+    if (lead.isSynthetic === true || delivery.isSynthetic === true)
+      return this.block(u, delivery, 'synthetic_test_traffic');
 
     // QUEUE / SKIP RULE — never before the original lead delivery was accepted.
     const standing = leadStandingForUpdate({

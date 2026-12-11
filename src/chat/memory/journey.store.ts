@@ -1,3 +1,8 @@
+import {
+  requestedSyntheticMark,
+  setTurnSynthetic,
+  turnIsSynthetic,
+} from '../../test-traffic/traffic-context';
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -135,6 +140,8 @@ export type JourneyState = {
     consentToText?: boolean;
   };
   leadId?: string;
+  /** This conversation matched a lead another conversation created (docs/LEAD_DEDUPE.md). */
+  duplicateOf?: { leadId: string; engagementId: string; told?: boolean };
   appointment?: {
     id: string;
     type: string;
@@ -328,6 +335,9 @@ export type TurnSession = {
   aiPaused: boolean;
   handoffState: string;
   isNew: boolean;
+  /** Test traffic (docs/TEST_TRAFFIC.md) — the conversation row's own flag. */
+  isSynthetic?: boolean;
+  testRunId?: string | null;
 };
 
 /**
@@ -353,12 +363,21 @@ export class JourneyStore {
     let isNew = false;
     if (!row) {
       try {
+        // Only a conversation CREATED on a turn that carried a valid test-run token is marked.
+        const mark = requestedSyntheticMark();
         row = await this.prisma.conversation.create({
           data: {
             tenantId,
             locationId: locationId ?? null,
             externalKey,
             channel,
+            ...(mark
+              ? {
+                  isSynthetic: true,
+                  testRunId: mark.testRunId,
+                  trafficClass: 'TEST_RUN',
+                }
+              : {}),
             state: emptyJourney() as unknown as Prisma.InputJsonValue,
           },
         });
@@ -374,7 +393,14 @@ export class JourneyStore {
         } else throw e;
       }
     }
+    // Everything written for the rest of the turn follows THIS conversation's flag: an
+    // existing real conversation stays real even when a token is presented later.
+    setTurnSynthetic(
+      row.isSynthetic ? { testRunId: row.testRunId ?? null } : null,
+    );
     return {
+      isSynthetic: row.isSynthetic === true,
+      testRunId: row.testRunId ?? null,
       conversationId: row.id,
       externalKey,
       tenantId,
@@ -441,6 +467,7 @@ export class JourneyStore {
         role,
         content: content.slice(0, 20_000),
         metadata: metadata as Prisma.InputJsonValue | undefined,
+        ...(turnIsSynthetic() ? { isSynthetic: true } : {}),
       },
     });
   }

@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { syntheticStamp } from '../test-traffic/traffic-context';
 
 const PII_KEYS = new Set([
   'email',
@@ -48,6 +49,8 @@ export class AnalyticsService {
             | Prisma.InputJsonValue
             | undefined,
           conversationExternalKey: conversationExternalKey ?? null,
+          // Events written during a test-traffic turn carry the conversation's flag.
+          ...syntheticStamp(),
         },
       })
       .catch(() => null);

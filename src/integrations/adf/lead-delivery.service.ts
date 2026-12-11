@@ -28,7 +28,15 @@ import {
 import { AdfSerializationError, serializeAdf } from './adf-serializer';
 import { validateAdfRoundTrip } from './adf-validator';
 import { mapLeadToAdf } from './adf-lead-mapper';
-import { destinationDomain, UnsafeHeaderValueError } from './destination';
+import {
+  destinationDomain,
+  maskDestination,
+  UnsafeHeaderValueError,
+} from './destination';
+import {
+  allowedTestLeadDestination,
+  SYNTHETIC_BLOCK_REASON,
+} from '../../test-traffic/test-run-token';
 import {
   leadConsentEndpoints,
   LeadConsentStanding,
@@ -223,6 +231,8 @@ export class LeadDeliveryService implements OnModuleInit {
         email: true,
         phone: true,
         source: true,
+        isSynthetic: true,
+        testRunId: true,
       },
     });
     if (!lead) return this.skip('lead_not_found');
@@ -256,6 +266,50 @@ export class LeadDeliveryService implements OnModuleInit {
 
     const t = transitionDelivery(null, 'QUEUED', { kind: 'enqueued' });
     if (!t.ok || t.noop) throw new Error('lead_delivery_enqueue_transition');
+    // Test traffic (docs/TEST_TRAFFIC.md): a synthetic lead is never handed to the store's real
+    // destination. Unless its test run names an allow-listed test destination, the row is
+    // recorded and BLOCKED here — no outbox event, nothing for a transport to pick up.
+    const synthetic = lead.isSynthetic === true;
+    if (synthetic && !(await this.testDestinationFor(lead.testRunId))) {
+      try {
+        const row = await this.prisma.$transaction(async (tx) => {
+          const d = await tx.leadDelivery.create({
+            data: {
+              tenantId: lead.tenantId,
+              locationId: lead.locationId,
+              leadId: lead.id,
+              channel,
+              department,
+              idempotencyKey,
+              status: 'QUEUED',
+              correlationId: randomUUID(),
+              isSynthetic: true,
+              testRunId: lead.testRunId,
+            },
+          });
+          await tx.leadDeliveryEvent.create({
+            data: {
+              tenantId: lead.tenantId,
+              deliveryId: d.id,
+              fromStatus: null,
+              toStatus: 'QUEUED',
+              reasonCode: 'enqueued',
+            },
+          });
+          return d;
+        });
+        await this.block(row, SYNTHETIC_BLOCK_REASON);
+        this.metrics.increment('adf.delivery.synthetic_blocked');
+        return { status: 'skipped', reason: SYNTHETIC_BLOCK_REASON };
+      } catch (e: unknown) {
+        if (
+          e instanceof Prisma.PrismaClientKnownRequestError &&
+          e.code === 'P2002'
+        )
+          return { status: 'skipped', reason: SYNTHETIC_BLOCK_REASON };
+        throw e;
+      }
+    }
     try {
       const deliveryId = await this.prisma.$transaction(async (tx) => {
         const d = await tx.leadDelivery.create({
@@ -268,6 +322,9 @@ export class LeadDeliveryService implements OnModuleInit {
             idempotencyKey,
             status: 'QUEUED',
             correlationId: randomUUID(),
+            ...(synthetic
+              ? { isSynthetic: true, testRunId: lead.testRunId }
+              : {}),
           },
           select: { id: true },
         });
@@ -310,6 +367,23 @@ export class LeadDeliveryService implements OnModuleInit {
       }
       throw e;
     }
+  }
+
+  /**
+   * The isolated destination a synthetic lead may go to: the one its test run names, and only
+   * while that address is on the server-side `TEST_LEAD_DESTINATIONS` allow-list (default
+   * empty). A revoked run names nothing.
+   */
+  private async testDestinationFor(
+    testRunId: string | null | undefined,
+  ): Promise<string | null> {
+    if (!testRunId) return null;
+    const run = await this.prisma.testRun.findUnique({
+      where: { id: testRunId },
+      select: { testLeadDestination: true, revokedAt: true },
+    });
+    if (!run || run.revokedAt) return null;
+    return allowedTestLeadDestination(run.testLeadDestination);
   }
 
   private skip(reason: string): EnqueueResult {
@@ -680,6 +754,15 @@ export class LeadDeliveryService implements OnModuleInit {
         'lead_missing',
       );
 
+    // Test traffic: checked at SEND time too, so a replay, a re-queue or a lead classified as
+    // test after it was queued can never reach the store's real destination.
+    const synthetic = d.isSynthetic === true || lead.isSynthetic === true;
+    const testDestination = synthetic
+      ? await this.testDestinationFor(lead.testRunId ?? d.testRunId)
+      : null;
+    if (synthetic && !testDestination)
+      return this.block(d, SYNTHETIC_BLOCK_REASON);
+
     const env = readLeadDeliveryEnv();
     // The delivery row was created for ONE rooftop (its locationId is part of the idempotency
     // key). Flags, routing and the final guard use THAT rooftop — never wherever the lead is
@@ -709,7 +792,11 @@ export class LeadDeliveryService implements OnModuleInit {
     if (!gate.open) return this.block(d, gate.reason);
     if (!route) return this.block(d, 'no_route');
 
-    const destination = this.routes.revealDestination(route);
+    // A synthetic lead goes ONLY to its allow-listed test destination; the store's own
+    // address is not even decrypted for it. Every other gate above and below still applies.
+    const destination = synthetic
+      ? testDestination
+      : this.routes.revealDestination(route);
     if (!destination) return this.block(d, 'destination_unavailable');
     const destCheck = checkDestinationForMode({
       mode: gate.mode,
@@ -819,8 +906,12 @@ export class LeadDeliveryService implements OnModuleInit {
           attempts: attempt,
           deliveryMode: gate.mode,
           routeId: route.id,
-          destinationFingerprint: route.destinationFingerprint,
-          destinationMasked: route.destinationMasked,
+          destinationFingerprint: synthetic
+            ? null
+            : route.destinationFingerprint,
+          destinationMasked: synthetic
+            ? maskDestination(destination)
+            : route.destinationMasked,
           payloadSha256: createHash('sha256').update(xml).digest('hex'),
           payloadBytes: Buffer.byteLength(xml, 'utf8'),
           // Pre-declare the Message-ID. providerName stays null until the transport accepts.
