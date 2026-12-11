@@ -61,6 +61,7 @@ import { SurveysModule } from './surveys/surveys.module';
 import { WorkflowLabModule } from './workflow-lab/workflow-lab.module';
 import { ToolRegistryModule } from './tool-registry/tool-registry.module';
 import { CrmWorkforceModule } from './crm-workforce/crm-workforce.module';
+import { OpsAlertsModule } from './ops-alerts/ops-alerts.module';
 
 import { JwtAuthGuard } from './auth/guards/jwt-auth.guard';
 import { RolesGuard } from './auth/guards/roles.guard';
@@ -150,6 +151,7 @@ function isCredentialRoute(context: ExecutionContext): boolean {
     WorkflowLabModule,
     ToolRegistryModule,
     CrmWorkforceModule,
+    OpsAlertsModule,
   ],
 
   providers: [

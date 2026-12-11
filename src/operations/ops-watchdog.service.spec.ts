@@ -36,6 +36,11 @@ function setup(
     accepted?: unknown[];
     outbox?: unknown[];
     escalations?: unknown[];
+    slaBreaches?: unknown[];
+    notifyFailed?: unknown[];
+    noRecipient?: unknown[];
+    verifiedRecipients?: unknown[];
+    incidents?: unknown;
     tenants?: Array<{ id: string; slug: string }>;
     runsOk?: unknown[];
     runsAny?: unknown[];
@@ -60,7 +65,26 @@ function setup(
     },
     outboxEvent: { groupBy: jest.fn().mockResolvedValue(over.outbox ?? []) },
     escalation: {
-      groupBy: jest.fn().mockResolvedValue(over.escalations ?? []),
+      // One mock, four checks: the unnotified check filters on `notifiedAt: null`, the SLA check
+      // on `slaDueAt`, the failed-notification check on FAILED and the recipient check on NOT_SENT.
+      groupBy: jest.fn(
+        async (args: {
+          where: {
+            notifiedAt?: null;
+            slaDueAt?: unknown;
+            notificationStatus?: unknown;
+          };
+        }) => {
+          if (args.where.notifiedAt === null) return over.escalations ?? [];
+          if (args.where.slaDueAt) return over.slaBreaches ?? [];
+          if (args.where.notificationStatus === 'FAILED')
+            return over.notifyFailed ?? [];
+          return over.noRecipient ?? [];
+        },
+      ),
+    },
+    escalationRecipient: {
+      groupBy: jest.fn().mockResolvedValue(over.verifiedRecipients ?? []),
     },
     tenant: {
       findMany: jest.fn(
@@ -110,6 +134,7 @@ function setup(
     state as never,
     (over.llm ?? healthyLlm()) as never,
     { increment: jest.fn() } as never,
+    over.incidents as never,
   );
   const warn = jest
     .spyOn((svc as unknown as { logger: { warn: () => void } }).logger, 'warn')
@@ -575,5 +600,171 @@ describe('OpsWatchdogService.tick', () => {
     const s = setup({ state: fresh });
     await s.svc.tick();
     expect(s.state.set).not.toHaveBeenCalled();
+  });
+});
+
+describe('OpsWatchdogService handoff queue conditions', () => {
+  it('raises SLA breaches, failed notifications and a dealership without a verified recipient', async () => {
+    const s = setup({
+      state: fresh,
+      slaBreaches: [
+        { tenantId: 't1', _count: { _all: 2 }, _min: { slaDueAt: ago(90) } },
+      ],
+      notifyFailed: [
+        {
+          tenantId: 't1',
+          _count: { _all: 1 },
+          _max: { notificationUpdatedAt: ago(5) },
+        },
+      ],
+      noRecipient: [
+        {
+          tenantId: 't1',
+          needsManagerReview: true,
+          _count: { _all: 25 },
+          _min: { createdAt: ago(3000) },
+        },
+        {
+          tenantId: 't1',
+          needsManagerReview: false,
+          _count: { _all: 2 },
+          _min: { createdAt: ago(20) },
+        },
+      ],
+    });
+    const out = await s.svc.evaluate({}, NOW, cfg);
+    expect(codes(out)).toEqual([
+      'escalation.no_verified_recipient',
+      'escalation.notification_failed',
+      'escalation.sla_breached',
+    ]);
+    expect(
+      out.find((c) => c.code === 'escalation.sla_breached')?.context,
+    ).toEqual({ count: 2, oldestOverdueMinutes: 90 });
+    expect(
+      out.find((c) => c.code === 'escalation.no_verified_recipient')?.context,
+    ).toEqual({ count: 27, awaitingManagerReview: 25, oldestAgeMinutes: 3000 });
+  });
+
+  it('does not raise the recipient condition once a verified recipient exists', async () => {
+    const s = setup({
+      state: fresh,
+      noRecipient: [
+        {
+          tenantId: 't1',
+          needsManagerReview: false,
+          _count: { _all: 2 },
+          _min: { createdAt: ago(20) },
+        },
+      ],
+      verifiedRecipients: [{ tenantId: 't1', _count: { _all: 1 } }],
+    });
+    expect(codes(await s.svc.evaluate({}, NOW, cfg))).toEqual([]);
+    expect(
+      s.prisma.escalationRecipient.groupBy.mock.calls[0][0].where,
+    ).toMatchObject({ enabled: true, verified: true });
+  });
+
+  it('treats SENT, DELIVERED and SUPPRESSED handoffs as not unnotified, and never counts rows without an SLA', async () => {
+    const s = setup({ state: fresh });
+    await s.svc.evaluate({ tenantId: 't9' }, NOW, cfg);
+    const calls = s.prisma.escalation.groupBy.mock.calls.map(
+      (c) => (c[0] as { where: Record<string, unknown> }).where,
+    );
+    expect(calls[0]).toMatchObject({
+      tenantId: 't9',
+      notificationStatus: { notIn: ['SENT', 'DELIVERED', 'SUPPRESSED'] },
+    });
+    expect(calls[1]).toMatchObject({
+      tenantId: 't9',
+      status: 'OPEN',
+      acknowledgedAt: null,
+      slaDueAt: { lt: NOW },
+    });
+    for (const where of calls) expect(where).toMatchObject({ tenantId: 't9' });
+  });
+});
+
+describe('OpsWatchdogService incidents', () => {
+  const incidents = () => ({
+    syncWatchdog: jest.fn(async (conds: Array<{ code: string }>) => ({
+      opened: conds.length,
+      recovered: 0,
+      alertIdByKey: new Map(
+        conds.map((c) => [`${c.code}|t:t1|`, `alert-${c.code}`]),
+      ),
+    })),
+    recordWatchdogHealth: jest.fn().mockResolvedValue(undefined),
+    retryDue: jest.fn().mockResolvedValue(0),
+    recordEnvDelivery: jest.fn().mockResolvedValue(undefined),
+  });
+  const escalations = [
+    { tenantId: 't1', _count: { _all: 25 }, _min: { createdAt: ago(3000) } },
+  ];
+
+  it('stores every condition as an incident even with no webhook configured', async () => {
+    const inc = incidents();
+    const s = setup({
+      state: fresh,
+      escalations,
+      webhook: false,
+      incidents: inc,
+    });
+    await s.svc.run(NOW, cfg);
+    expect(s.notify).not.toHaveBeenCalled();
+    const [conds, checks] = inc.syncWatchdog.mock.calls[0] as unknown as [
+      Array<Record<string, unknown>>,
+      Array<{ name: string; ok: boolean; codes: string[] }>,
+    ];
+    expect(conds).toEqual([
+      expect.objectContaining({
+        code: 'escalation.unnotified',
+        severity: 'CRITICAL',
+        source: 'watchdog',
+        tenantId: 't1',
+        details: expect.objectContaining({ count: 25 }),
+      }),
+    ]);
+    expect(checks.map((c) => c.name)).toContain('escalation_unnotified');
+    expect(checks.every((c) => c.ok)).toBe(true);
+    expect(inc.recordWatchdogHealth).toHaveBeenCalledWith(checks, NOW);
+    expect(inc.retryDue).toHaveBeenCalledWith(NOW);
+  });
+
+  it('reports a failed check as not ok so its incidents are never auto-resolved', async () => {
+    const inc = incidents();
+    const s = setup({ state: fresh, incidents: inc });
+    s.prisma.outboxEvent.groupBy.mockRejectedValue(new Error('db'));
+    await s.svc.run(NOW, cfg);
+    const checks = (
+      inc.syncWatchdog.mock.calls[0] as unknown as [
+        unknown,
+        Array<{ name: string; ok: boolean; codes: string[] }>,
+      ]
+    )[1];
+    expect(checks.find((c) => c.name === 'outbox_dead')).toMatchObject({
+      ok: false,
+      codes: ['outbox.dead'],
+    });
+  });
+
+  it('records the env-webhook attempt beside the incident', async () => {
+    const inc = incidents();
+    const s = setup({ state: fresh, escalations, incidents: inc });
+    await s.svc.run(NOW, cfg);
+    expect(inc.recordEnvDelivery).toHaveBeenCalledWith(
+      'alert-escalation.unnotified',
+      { delivered: true },
+      NOW,
+    );
+  });
+
+  it('a failing incident store does not stop the log line or the webhook', async () => {
+    const inc = incidents();
+    inc.syncWatchdog.mockRejectedValue(new Error('db'));
+    const s = setup({ state: fresh, escalations, incidents: inc });
+    const out = await s.svc.run(NOW, cfg);
+    expect(out.raised).toBe(1);
+    expect(s.notify).toHaveBeenCalledTimes(1);
   });
 });
