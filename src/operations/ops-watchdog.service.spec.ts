@@ -40,6 +40,8 @@ function setup(
     runsOk?: unknown[];
     runsAny?: unknown[];
     state?: Record<string, { value: Record<string, unknown>; at: Date }>;
+    reviewGroups?: unknown[];
+    reviewRoutes?: unknown[];
     webhook?: boolean;
     notify?: jest.Mock;
     llm?: ReturnType<typeof healthyLlm>;
@@ -57,6 +59,10 @@ function setup(
     leadDelivery: {
       groupBy: leadGroupBy,
       findMany: jest.fn().mockResolvedValue(over.leadSample ?? []),
+    },
+    leadDeliveryRoute: {
+      groupBy: jest.fn().mockResolvedValue(over.reviewGroups ?? []),
+      findMany: jest.fn().mockResolvedValue(over.reviewRoutes ?? []),
     },
     outboxEvent: { groupBy: jest.fn().mockResolvedValue(over.outbox ?? []) },
     escalation: {
@@ -229,6 +235,50 @@ describe('OpsWatchdogService.evaluate', () => {
       },
     });
     expect(out[0].summary).toMatch(/^Delivery monitoring unavailable/);
+  });
+
+  it('raises a condition per tenant for lead destinations flagged after a bounce or complaint', async () => {
+    const s = setup({
+      state: fresh,
+      reviewGroups: [
+        {
+          tenantId: 't1',
+          _count: { _all: 2 },
+          _max: { needsReviewAt: ago(30) },
+        },
+      ],
+      reviewRoutes: [
+        { id: 'route_1', tenantId: 't1', needsReviewReason: 'hard_bounce' },
+        { id: 'route_2', tenantId: 't1', needsReviewReason: 'complaint' },
+        { id: 'route_9', tenantId: 't2', needsReviewReason: 'hard_bounce' },
+      ],
+    });
+    const out = await s.svc.evaluate({}, NOW, cfg);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({
+      code: 'lead_delivery.destination_needs_review',
+      severity: 'critical',
+      tenantId: 't1',
+      context: {
+        count: 2,
+        routeIds: 'route_1,route_2',
+        reasons: 'complaint,hard_bounce',
+      },
+      newestAt: ago(30),
+    });
+    // Ids and reason codes only: never the destination address.
+    expect(JSON.stringify(out)).not.toContain('@');
+    expect(s.prisma.leadDeliveryRoute.groupBy.mock.calls[0][0].where).toEqual({
+      needsReview: true,
+    });
+  });
+
+  it('scopes the destination-review condition to the tenant being evaluated', async () => {
+    const s = setup({ state: fresh });
+    await s.svc.evaluate({ tenantId: 't1' }, NOW, cfg);
+    expect(
+      s.prisma.leadDeliveryRoute.groupBy.mock.calls[0][0].where,
+    ).toMatchObject({ tenantId: 't1', needsReview: true });
   });
 
   it('does not keep raising the monitor condition once the monitor reads again', async () => {
