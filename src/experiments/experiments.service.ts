@@ -154,6 +154,7 @@ export class ExperimentsService {
     const exposures = await this.prisma.analyticsEvent.findMany({
       where: {
         tenantId,
+        isSynthetic: false,
         eventType: 'experiment_exposure',
         // Only this run's exposures: a reused key never inherits an earlier run's data.
         occurredAt: { gte: ex.startedAt ?? ex.createdAt },

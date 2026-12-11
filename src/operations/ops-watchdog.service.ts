@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -9,8 +9,17 @@ import {
   OpsAlertSeverity,
 } from '../observability/ops-alert.service';
 import { OpsStateStore } from '../observability/ops-state.store';
-import { DIAL_DIFFERENCE_FEED_SOURCES } from '../integrations/vauto/dial-difference-feed-map';
+import { activeFeedSources } from '../integrations/vauto/dial-difference-feed-map';
 import { RESEND_MONITOR_STATE_KEY } from '../integrations/adf/resend-delivery-monitor.service';
+import {
+  OpsIncidentService,
+  WatchdogCheckResult,
+} from '../ops-alerts/ops-incident.service';
+import {
+  IncidentInput,
+  incidentDedupeKey,
+  toIncidentSeverity,
+} from '../ops-alerts/ops-alert.types';
 
 export const WORKER_HEARTBEAT_KEY = 'worker.heartbeat';
 
@@ -87,6 +96,25 @@ export function readWatchdogConfig(
   };
 }
 
+/** Handoff states that still need a person. */
+const ESCALATION_ACTIVE = ['OPEN', 'ACKNOWLEDGED', 'IN_PROGRESS'] as const;
+/** Notification states that mean somebody outside the console was reached, or none was due. */
+const ESCALATION_REACHED = ['SENT', 'DELIVERED', 'SUPPRESSED'] as const;
+
+/** The incident a condition maps to in the staff notification center. */
+export function conditionToIncident(c: OpsCondition): IncidentInput {
+  return {
+    code: c.code,
+    severity: toIncidentSeverity(c.severity),
+    source: 'watchdog',
+    tenantId: c.tenantId,
+    locationId: null,
+    subject: c.subject,
+    summary: c.summary,
+    details: c.context,
+  };
+}
+
 const ageMin = (from: Date | null | undefined, now: Date): number | null =>
   from ? Math.max(0, Math.round((now.getTime() - from.getTime()) / MIN)) : null;
 
@@ -108,6 +136,8 @@ export class OpsWatchdogService {
     private readonly state: OpsStateStore,
     private readonly llm: LlmRouterService,
     private readonly metrics: MetricsService,
+    /** Persistent incidents + notification center. Absent only in older unit tests. */
+    @Optional() private readonly incidents?: OpsIncidentService,
   ) {}
 
   /** Runs in the process that owns background work (same gate as the other worker crons). */
@@ -120,8 +150,37 @@ export class OpsWatchdogService {
       if (process.env.OUTBOX_PROCESSOR_ENABLED === 'false') {
         // An API replica cannot vouch for the worker's data sweeps, but it is the only process
         // left to notice that the worker itself has stopped.
-        const stale = await this.heartbeatCondition(new Date(), cfg);
-        if (stale) await this.raise(stale, new Date(), cfg);
+        const now = new Date();
+        const started = Date.now();
+        const stale = await this.heartbeatCondition(now, cfg);
+        const synced = await this.syncIncidents(
+          stale ? [stale] : [],
+          [
+            {
+              name: 'heartbeat',
+              ok: true,
+              durationMs: Date.now() - started,
+              conditions: stale ? 1 : 0,
+              codes: ['worker.heartbeat_stale'],
+            },
+          ],
+          now,
+          cfg,
+        );
+        if (stale)
+          await this.raise(
+            stale,
+            now,
+            cfg,
+            synced?.get(incidentDedupeKey(conditionToIncident(stale))),
+          );
+        // With the worker down this replica is the only process left to post the alert.
+        if (this.incidents)
+          await this.incidents
+            .deliverDue(now)
+            .catch(() =>
+              this.metrics.increment('ops.watchdog.delivery_failed'),
+            );
         return;
       }
       await this.beat();
@@ -146,12 +205,60 @@ export class OpsWatchdogService {
     now: Date = new Date(),
     cfg: WatchdogConfig = readWatchdogConfig(),
   ): Promise<{ conditions: number; raised: number }> {
-    const conditions = await this.evaluate({}, now, cfg);
+    const { conditions, checks } = await this.evaluateDetailed({}, now, cfg);
+    // Incidents first: they are the record. The log line and the optional env webhook follow.
+    const synced = await this.syncIncidents(conditions, checks, now, cfg);
+    if (this.incidents) {
+      await this.incidents
+        .recordWatchdogHealth(checks, now)
+        .catch(() =>
+          this.metrics.increment('ops.watchdog.health_write_failed'),
+        );
+    }
     let raised = 0;
-    for (const c of conditions) if (await this.raise(c, now, cfg)) raised++;
+    for (const c of conditions)
+      if (
+        await this.raise(
+          c,
+          now,
+          cfg,
+          synced?.get(incidentDedupeKey(conditionToIncident(c))),
+        )
+      )
+        raised++;
+    // Last, and bounded: external posts must never delay the incident record or the log lines.
+    if (this.incidents)
+      await this.incidents
+        .deliverDue(now)
+        .catch(() => this.metrics.increment('ops.watchdog.delivery_failed'));
     this.metrics.increment('ops.watchdog.ticks');
     if (raised) this.metrics.increment('ops.watchdog.raised', raised);
     return { conditions: conditions.length, raised };
+  }
+
+  /** Upsert incidents and auto-resolve recovered ones. Never fails the tick. */
+  private async syncIncidents(
+    conditions: OpsCondition[],
+    checks: WatchdogCheckResult[],
+    now: Date,
+    cfg: WatchdogConfig,
+  ): Promise<Map<string, string> | null> {
+    if (!this.incidents) return null;
+    try {
+      const r = await this.incidents.syncWatchdog(
+        conditions.map(conditionToIncident),
+        checks,
+        now,
+        cfg.realertMs,
+      );
+      if (r.opened) this.metrics.increment('ops.incident.opened', r.opened);
+      if (r.recovered)
+        this.metrics.increment('ops.incident.recovered', r.recovered);
+      return r.alertIdByKey;
+    } catch {
+      this.metrics.increment('ops.incident.sync_failed');
+      return null;
+    }
   }
 
   private cooldownKey(c: OpsCondition): string {
@@ -163,6 +270,8 @@ export class OpsWatchdogService {
     c: OpsCondition,
     now: Date,
     cfg: WatchdogConfig = readWatchdogConfig(),
+    /** Incident this condition belongs to, so the env-webhook attempt is recorded beside it. */
+    alertId?: string,
   ): Promise<boolean> {
     const key = this.cooldownKey(c);
     const claim = await this.state.claim(
@@ -187,6 +296,10 @@ export class OpsWatchdogService {
       summary: c.summary,
       context,
     });
+    if (alertId && this.incidents)
+      await this.incidents
+        .recordEnvDelivery(alertId, sent, now)
+        .catch(() => undefined);
     // A webhook outage must not swallow the alert for a whole hour.
     if (!sent.delivered && sent.reason === 'delivery_failed')
       await this.state
@@ -204,33 +317,122 @@ export class OpsWatchdogService {
     now: Date = new Date(),
     cfg: WatchdogConfig = readWatchdogConfig(),
   ): Promise<OpsCondition[]> {
-    const checks: Array<() => Promise<OpsCondition[]>> = [
-      () => this.deliveryFailures(scope, now),
-      () => this.acceptedNotDelivered(scope, now, cfg),
-      () => this.monitorUnavailable(now),
-      () => this.outboxDead(scope, now),
-      () => this.unnotifiedEscalations(scope, now, cfg),
-      async () =>
-        this.feedConditions(await this.feedHealth(scope, now, cfg), cfg),
-      () => this.llmConditions(scope),
-      async () => {
-        const c = await this.heartbeatCondition(now, cfg);
-        return c ? [c] : [];
+    return (await this.evaluateDetailed(scope, now, cfg)).conditions;
+  }
+
+  /**
+   * `evaluate` plus what each check did: whether it ran, how long it took, and which condition
+   * codes it owns. Recovery is only ever inferred from a check that ran successfully.
+   */
+  async evaluateDetailed(
+    scope: WatchdogScope = {},
+    now: Date = new Date(),
+    cfg: WatchdogConfig = readWatchdogConfig(),
+  ): Promise<{ conditions: OpsCondition[]; checks: WatchdogCheckResult[] }> {
+    const checks: Array<{
+      name: string;
+      codes: string[];
+      run: () => Promise<OpsCondition[]>;
+    }> = [
+      {
+        name: 'lead_delivery_failures',
+        codes: [
+          'lead_delivery.dead',
+          'lead_delivery.failed',
+          'lead_delivery.blocked',
+        ],
+        run: () => this.deliveryFailures(scope, now),
+      },
+      {
+        name: 'lead_delivery_accepted',
+        codes: ['lead_delivery.accepted_not_delivered'],
+        run: () => this.acceptedNotDelivered(scope, now, cfg),
+      },
+      {
+        name: 'delivery_monitor',
+        codes: ['lead_delivery.monitor_unavailable'],
+        run: () => this.monitorUnavailable(now),
+      },
+      {
+        name: 'delivery_destinations',
+        codes: ['lead_delivery.destination_needs_review'],
+        run: () => this.destinationsNeedingReview(scope),
+      },
+      {
+        name: 'outbox_dead',
+        codes: ['outbox.dead'],
+        run: () => this.outboxDead(scope, now),
+      },
+      {
+        name: 'escalation_unnotified',
+        codes: ['escalation.unnotified'],
+        run: () => this.unnotifiedEscalations(scope, now, cfg),
+      },
+      {
+        name: 'escalation_sla',
+        codes: ['escalation.sla_breached'],
+        run: () => this.escalationSlaBreaches(scope, now),
+      },
+      {
+        name: 'escalation_notification_failed',
+        codes: ['escalation.notification_failed'],
+        run: () => this.escalationNotificationFailures(scope, now),
+      },
+      {
+        name: 'escalation_recipients',
+        codes: ['escalation.no_verified_recipient'],
+        run: () => this.escalationsWithoutRecipient(scope, now),
+      },
+      {
+        name: 'inventory_feeds',
+        codes: ['inventory.feed_stale'],
+        run: async () =>
+          this.feedConditions(await this.feedHealth(scope, now, cfg), cfg),
+      },
+      {
+        name: 'llm',
+        codes: ['llm.budget_exhausted', 'llm.circuit_open'],
+        run: () => this.llmConditions(scope),
+      },
+      {
+        name: 'worker_heartbeat',
+        codes: ['worker.heartbeat_stale'],
+        run: async () => {
+          const c = await this.heartbeatCondition(now, cfg);
+          return c ? [c] : [];
+        },
       },
     ];
     const out: OpsCondition[] = [];
+    const results: WatchdogCheckResult[] = [];
     for (const check of checks) {
+      const started = Date.now();
       try {
-        out.push(...(await check()));
+        const found = await check.run();
+        out.push(...found);
+        results.push({
+          name: check.name,
+          ok: true,
+          durationMs: Date.now() - started,
+          conditions: found.length,
+          codes: check.codes,
+        });
       } catch {
         this.metrics.increment('ops.watchdog.check_failed');
+        results.push({
+          name: check.name,
+          ok: false,
+          durationMs: Date.now() - started,
+          conditions: 0,
+          codes: check.codes,
+        });
       }
     }
     const slugs = await this.slugs(out.map((c) => c.tenantId));
     for (const c of out)
       if (c.tenantId && !c.tenantSlug)
         c.tenantSlug = slugs.get(c.tenantId) ?? null;
-    return out;
+    return { conditions: out, checks: results };
   }
 
   private async slugs(ids: Array<string | null>): Promise<Map<string, string>> {
@@ -259,6 +461,8 @@ export class OpsWatchdogService {
   ): Promise<OpsCondition[]> {
     const where: Prisma.LeadDeliveryWhereInput = {
       ...this.where(scope),
+      // Test-traffic deliveries are BLOCKED by design and are not a delivery problem.
+      isSynthetic: false,
       status: { in: ['DEAD', 'FAILED', 'BLOCKED'] },
       updatedAt: { gte: new Date(now.getTime() - EVENT_LOOKBACK_MS) },
     };
@@ -328,6 +532,7 @@ export class OpsWatchdogService {
       by: ['tenantId'],
       where: {
         ...this.where(scope),
+        isSynthetic: false,
         status: 'ACCEPTED',
         deliveryMode: 'live',
         // Only a provider whose delivery status AMQUR can read. Plain SMTP never reports it.
@@ -354,6 +559,53 @@ export class OpsWatchdogService {
         oldestAgeMinutes: ageMin(g._min.acceptedAt, now),
       },
     }));
+  }
+
+  /**
+   * closure-delivery: lead destinations flagged `needsReview` after a hard bounce or a spam
+   * complaint. The route keeps sending; someone has to look at the address.
+   */
+  private async destinationsNeedingReview(
+    scope: WatchdogScope,
+  ): Promise<OpsCondition[]> {
+    const groups = await this.prisma.leadDeliveryRoute.groupBy({
+      by: ['tenantId'],
+      where: { ...this.where(scope), needsReview: true },
+      _count: { _all: true },
+      _max: { needsReviewAt: true },
+    });
+    if (!groups.length) return [];
+    const sample = await this.prisma.leadDeliveryRoute.findMany({
+      where: { ...this.where(scope), needsReview: true },
+      orderBy: { needsReviewAt: 'desc' },
+      take: 60,
+      select: { id: true, tenantId: true, needsReviewReason: true },
+    });
+    return groups.map((g) => {
+      const mine = sample.filter((r) => r.tenantId === g.tenantId);
+      return {
+        code: 'lead_delivery.destination_needs_review',
+        severity: 'critical' as const,
+        tenantId: g.tenantId,
+        tenantSlug: null,
+        subject: null,
+        summary:
+          'A lead destination bounced or was reported as spam by its mailbox. Leads sent there may not be arriving; the destination needs review.',
+        context: {
+          count: g._count._all,
+          routeIds: mine
+            .slice(0, SAMPLE_IDS)
+            .map((r) => r.id)
+            .join(','),
+          reasons: [
+            ...new Set(mine.map((r) => r.needsReviewReason ?? 'unknown')),
+          ]
+            .sort()
+            .join(','),
+        },
+        ...(g._max.needsReviewAt ? { newestAt: g._max.needsReviewAt } : {}),
+      };
+    });
   }
 
   /** The delivery monitor said its key cannot read message status. */
@@ -433,7 +685,11 @@ export class OpsWatchdogService {
     }));
   }
 
-  /** Handoffs that are open and that nobody was notified about. */
+  /**
+   * Handoffs that are open and that nobody outside the console has been told about: no legacy
+   * webhook delivery, and a notification state that is not SENT/DELIVERED (or SUPPRESSED, which
+   * is test traffic). In-app-only handoffs count — a row in the console is not a person told.
+   */
   private async unnotifiedEscalations(
     scope: WatchdogScope,
     now: Date,
@@ -443,8 +699,11 @@ export class OpsWatchdogService {
       by: ['tenantId'],
       where: {
         ...this.where(scope),
+        // A test-traffic handoff never notifies anyone, on purpose.
+        isSynthetic: false,
         status: 'OPEN',
         notifiedAt: null,
+        notificationStatus: { notIn: [...ESCALATION_REACHED] },
         createdAt: {
           lt: new Date(now.getTime() - cfg.escalationUnnotifiedMs),
         },
@@ -468,6 +727,122 @@ export class OpsWatchdogService {
     }));
   }
 
+  /** Open handoffs nobody acknowledged before their SLA time. Rows without an SLA never count. */
+  private async escalationSlaBreaches(
+    scope: WatchdogScope,
+    now: Date,
+  ): Promise<OpsCondition[]> {
+    const groups = await this.prisma.escalation.groupBy({
+      by: ['tenantId'],
+      where: {
+        ...this.where(scope),
+        status: 'OPEN',
+        acknowledgedAt: null,
+        slaDueAt: { lt: now },
+      },
+      _count: { _all: true },
+      _min: { slaDueAt: true },
+    });
+    return groups.map((g) => ({
+      code: 'escalation.sla_breached',
+      severity: 'critical' as const,
+      tenantId: g.tenantId,
+      tenantSlug: null,
+      subject: null,
+      summary:
+        'Customer handoffs passed their response time without being acknowledged.',
+      context: {
+        count: g._count._all,
+        oldestOverdueMinutes: ageMin(g._min.slaDueAt, now),
+      },
+    }));
+  }
+
+  /** Handoffs whose staff notification failed after every retry. */
+  private async escalationNotificationFailures(
+    scope: WatchdogScope,
+    now: Date,
+  ): Promise<OpsCondition[]> {
+    const groups = await this.prisma.escalation.groupBy({
+      by: ['tenantId'],
+      where: {
+        ...this.where(scope),
+        status: { in: [...ESCALATION_ACTIVE] },
+        notificationStatus: 'FAILED',
+      },
+      _count: { _all: true },
+      _max: { notificationUpdatedAt: true },
+    });
+    return groups.map((g) => ({
+      code: 'escalation.notification_failed',
+      severity: 'critical' as const,
+      tenantId: g.tenantId,
+      tenantSlug: null,
+      subject: null,
+      summary:
+        'Staff notifications for open customer handoffs failed and are no longer retrying.',
+      context: {
+        count: g._count._all,
+        newestAgeMinutes: ageMin(g._max.notificationUpdatedAt, now),
+      },
+      newestAt: g._max.notificationUpdatedAt ?? now,
+    }));
+  }
+
+  /**
+   * Dealerships with open handoffs and not one verified notification recipient: their handoffs
+   * are visible in the console only. Historical items waiting for manager review are counted
+   * separately so the number is not mistaken for new traffic.
+   */
+  private async escalationsWithoutRecipient(
+    scope: WatchdogScope,
+    now: Date,
+  ): Promise<OpsCondition[]> {
+    const groups = await this.prisma.escalation.groupBy({
+      by: ['tenantId', 'needsManagerReview'],
+      where: {
+        ...this.where(scope),
+        status: { in: [...ESCALATION_ACTIVE] },
+        notificationStatus: 'NOT_SENT',
+      },
+      _count: { _all: true },
+      _min: { createdAt: true },
+    });
+    if (!groups.length) return [];
+    const tenantIds = [...new Set(groups.map((g) => g.tenantId))];
+    const verified = await this.prisma.escalationRecipient.groupBy({
+      by: ['tenantId'],
+      where: { tenantId: { in: tenantIds }, enabled: true, verified: true },
+      _count: { _all: true },
+    });
+    const covered = new Set(verified.map((v) => v.tenantId));
+    return tenantIds
+      .filter((id) => !covered.has(id))
+      .map((tenantId) => {
+        const mine = groups.filter((g) => g.tenantId === tenantId);
+        const oldest = mine
+          .map((g) => g._min.createdAt)
+          .filter((d): d is Date => !!d)
+          .sort((a, b) => a.getTime() - b.getTime())[0];
+        return {
+          code: 'escalation.no_verified_recipient',
+          severity: 'warning' as const,
+          tenantId,
+          tenantSlug: null,
+          subject: null,
+          summary:
+            'Open customer handoffs are visible in the console only: this dealership has no verified notification recipient.',
+          context: {
+            count: mine.reduce((n, g) => n + g._count._all, 0),
+            awaitingManagerReview: mine
+              .filter((g) => g.needsManagerReview)
+              .reduce((n, g) => n + g._count._all, 0),
+            oldestAgeMinutes: ageMin(oldest, now),
+          },
+        };
+      });
+  }
+
   /**
    * Last successful import per expected vAuto feed. A feed is expected when its rooftop exists
    * here and either ingestion is enabled in this process or the feed has run before (the API
@@ -482,9 +857,7 @@ export class OpsWatchdogService {
     const tenants = await this.prisma.tenant.findMany({
       where: {
         slug: {
-          in: [
-            ...new Set(DIAL_DIFFERENCE_FEED_SOURCES.map((f) => f.tenantSlug)),
-          ],
+          in: [...new Set(activeFeedSources().map((f) => f.tenantSlug))],
         },
         ...(scope.tenantId ? { id: scope.tenantId } : {}),
       },
@@ -492,9 +865,7 @@ export class OpsWatchdogService {
     });
     if (!tenants.length) return [];
     const bySlug = new Map(tenants.map((t) => [t.slug, t.id]));
-    let feeds = DIAL_DIFFERENCE_FEED_SOURCES.filter((f) =>
-      bySlug.has(f.tenantSlug),
-    );
+    let feeds = activeFeedSources().filter((f) => bySlug.has(f.tenantSlug));
     if (scope.locationId) {
       const loc = await this.prisma.location.findFirst({
         where: { id: scope.locationId, ...this.where(scope, false) },

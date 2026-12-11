@@ -1,3 +1,4 @@
+import { syntheticStamp } from '../test-traffic/traffic-context';
 import { Injectable } from '@nestjs/common';
 import { TradeRequest, TradeRequestStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -110,6 +111,7 @@ export class TradeService {
     const vin = row.vin ? ` VIN ${row.vin}` : '';
     await this.prisma.escalation.create({
       data: {
+        ...syntheticStamp(),
         tenantId: row.tenantId,
         locationId: row.locationId,
         conversationId: row.conversationId,

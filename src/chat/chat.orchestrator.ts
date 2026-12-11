@@ -44,7 +44,13 @@ import {
 } from '../locations/store-hours.service';
 import { EscalationsService } from '../escalations/escalations.service';
 import { handoffReceiver } from '../escalations/handoff-receiver';
+import { vehicleKeyOf } from '../leads/lead-dedupe';
+import type { DedupeFacts } from '../leads/lead-dedupe';
 import { leadHandoffLine } from './dialogue/lead-handoff-line';
+import {
+  turnIsSynthetic,
+  withTrafficScope,
+} from '../test-traffic/traffic-context';
 import {
   conditionSplit,
   withInventoryCounts,
@@ -55,6 +61,7 @@ import {
   isListedUnit,
   listedLine,
   listedWording,
+  neverGuaranteed,
   rewriteStockWords,
   vautoListingOnly,
 } from '../integrations/vauto/customer-inventory-policy';
@@ -681,7 +688,18 @@ export class ChatOrchestrator {
 
   // ───────────────────────────────────────── entry
 
-  async handleMessage(input: {
+  /**
+   * Every turn runs inside a test-traffic scope (docs/TEST_TRAFFIC.md), whichever entry point
+   * called it, so rows written for a synthetic conversation are stamped as synthetic.
+   */
+  handleMessage(
+    input: Parameters<ChatOrchestrator['handleTurn']>[0],
+  ): Promise<ChatResponse> {
+    return withTrafficScope(() => this.handleTurn(input));
+  }
+
+  /** Internal: call handleMessage. Public only so its input type can be reused. */
+  async handleTurn(input: {
     message?: string;
     action?: string;
     vin?: string;
@@ -1403,6 +1421,7 @@ export class ChatOrchestrator {
    * about the selected listed vehicle (no cards) gets it only when a stock word was rewritten.
    */
   private applyListedWording(t: Turn, reply: string): string {
+    reply = neverGuaranteed(reply);
     if (!vautoListingOnly()) return reply;
     const lang = t.lang === 'es' ? 'es' : 'en';
     if (t.vehicles?.some((v) => v.status === 'PENDING_RECONCILIATION'))
@@ -1969,7 +1988,7 @@ export class ChatOrchestrator {
             price: v.price ?? null,
             status:
               v.status === 'PENDING_RECONCILIATION'
-                ? `LISTED in the store's current inventory as of ${v.lastSeenAt ?? 'the latest export'} (not confirmed available)`
+                ? `LISTED in the store's current inventory as of ${v.lastSeenAt ?? 'the latest export'} (not confirmed available${v.lifecycle === 'IN_TRANSIT' ? '; marked IN TRANSIT, not at the store yet' : ''})`
                 : v.status,
             stock: v.stock ?? null,
           })),
@@ -3658,6 +3677,7 @@ export class ChatOrchestrator {
       store: v.rooftopName || store.name,
       asOf: v.lastSeenAt,
       timezone: store.timezone,
+      inTransit: v.lifecycle === 'IN_TRANSIT',
     });
   }
 
@@ -9083,6 +9103,60 @@ export class ChatOrchestrator {
     });
   }
 
+  /** What makes this request "the same request" across conversations (docs/LEAD_DEDUPE.md). */
+  private leadDedupeInput(t: Turn): { facts: DedupeFacts; summary: string } {
+    const st = t.st;
+    const department: DedupeFacts['department'] =
+      st.department === 'service'
+        ? 'SERVICE'
+        : st.department === 'parts'
+          ? 'PARTS'
+          : 'SALES';
+    const has = (s: string) => (st.signals as string[]).includes(s);
+    const intent =
+      department === 'SERVICE'
+        ? 'service'
+        : department === 'PARTS'
+          ? 'parts'
+          : has('test_drive_requested')
+            ? 'test_drive'
+            : has('appointment_requested')
+              ? 'appointment'
+              : has('hold_requested')
+                ? 'hold'
+                : has('purchase_ready')
+                  ? 'purchase'
+                  : has('trade_provided')
+                    ? 'trade'
+                    : has('finance_interest')
+                      ? 'finance'
+                      : has('handoff_requested') ||
+                          st.specialist?.reason === 'callback'
+                        ? 'callback'
+                        : 'general';
+    const vehicleKey = vehicleKeyOf({
+      vin: st.selectedVin ?? st.pageVehicle?.vin,
+      stock: st.selectedVin ? undefined : st.pageVehicle?.stock,
+      model: st.pageVehicle?.model ?? st.criteria.model,
+      year: st.pageVehicle?.year ?? st.criteria.year,
+    });
+    const a =
+      st.appointment && st.appointment.status !== 'CANCELLED'
+        ? st.appointment
+        : null;
+    // An explicit, specific ask (a day/time) is material new information.
+    const requestKey =
+      a && (a.requestedDate || a.requestedTime)
+        ? `appointment:${a.type}:${a.requestedDate ?? ''}T${a.requestedTime ?? ''}`
+        : null;
+    const vehicle = st.selectedLabel ?? vehicleKey ?? 'no vehicle';
+    return {
+      facts: { department, intent, vehicleKey, requestKey },
+      // No contact details: department, intent and the vehicle label only.
+      summary: `${department} · ${intent} · ${vehicle}`.slice(0, 300),
+    };
+  }
+
   private async syncLead(t: Turn) {
     const st = t.st;
     const hasContact = !!(
@@ -9170,14 +9244,41 @@ export class ChatOrchestrator {
       scoreReasons: score.reasons,
       scoreVersion: score.version,
       nextBestAction: score.nextBestAction,
+      dedupe: this.leadDedupeInput(t),
     });
-    const isNewLead = !st.leadId;
-    st.leadId = lead.id;
+    // Cross-conversation duplicate (docs/LEAD_DEDUPE.md): the store was already handed this
+    // request by an earlier conversation, so nothing new is created or sent — no lead, no
+    // delivery, no CRM job, no follow-up campaign. The customer-facing reply is EXACTLY what
+    // a newly queued lead gets (the same code below, same wording): a different sentence
+    // would tell anyone who types a phone number and e-mail whether that person already has
+    // a request at this store. The suppression detail is staff-only (Command Center).
+    const suppressed =
+      lead.dedupe?.outcome === 'suppressed' ? lead.dedupe : null;
+    if (suppressed) {
+      if (!st.duplicateOf) {
+        this.metrics.increment('chat.lead_dedupe.suppressed');
+        void this.analytics.trackEvent(
+          t.tenantId,
+          t.locationId,
+          'lead_duplicate_suppressed',
+          { reason: suppressed.reason },
+          t.s.externalKey,
+        );
+      }
+      st.duplicateOf = {
+        leadId: suppressed.matchedLeadId,
+        engagementId: suppressed.engagementId,
+      };
+    } else st.duplicateOf = undefined;
+    const isNewLead = !suppressed && !st.leadId;
+    if (!suppressed) st.leadId = lead.id;
     // Consent captured before the lead existed (lead form, text consent) is linked to it now.
-    await this.consent
-      .linkLead(t.tenantId, t.s.externalKey, lead.id)
-      .catch(() => undefined);
-    if (st.appointment?.id) {
+    // Nothing of this conversation is attached to another conversation's lead.
+    if (!suppressed)
+      await this.consent
+        .linkLead(t.tenantId, t.s.externalKey, lead.id)
+        .catch(() => undefined);
+    if (st.appointment?.id && !suppressed) {
       await this.prisma.appointment.updateMany({
         where: { id: st.appointment.id, tenantId: t.tenantId, leadId: null },
         data: { leadId: lead.id },
@@ -9191,20 +9292,26 @@ export class ChatOrchestrator {
         { stage: score.stage },
         t.s.externalKey,
       );
-      await this.campaigns.onEvent({
-        tenantId: t.tenantId,
-        locationId: t.locationId,
-        trigger: 'lead.no_response',
-        subjectId: lead.id,
-      });
+      // Test traffic never enrols a customer follow-up.
+      if (!turnIsSynthetic())
+        await this.campaigns.onEvent({
+          tenantId: t.tenantId,
+          locationId: t.locationId,
+          trigger: 'lead.no_response',
+          subjectId: lead.id,
+        });
     }
     // CRM writeback is capability-gated and durable (outbox) — never a fake sync.
-    const routed = await this.crmSync.onLeadChanged(
-      t.tenantId,
-      t.locationId,
-      lead.id,
-      isNewLead ? 'lead.created' : 'lead.updated',
-    );
+    // A suppressed duplicate sends nothing. It is suppressed only while the matched lead's
+    // own delivery is in motion, so "queued" below is true of the customer's request.
+    const routed = suppressed
+      ? { queued: true, routes: [] as string[] }
+      : await this.crmSync.onLeadChanged(
+          t.tenantId,
+          t.locationId,
+          lead.id,
+          isNewLead ? 'lead.created' : 'lead.updated',
+        );
     // The lead exists and leadCapture is allowed (in production: a verified, live route).
     if (sp && hasContact) {
       sp.promised = true;

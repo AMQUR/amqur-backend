@@ -374,6 +374,20 @@ model Vehicle {
   /// Raw provider payload snippet for audit (minimized)
   rawSource Json?
 
+  // ── Field-level reconciliation (closure-inventory, additive) ──
+  /// Per-field verification records: { version, computedAt, fields: { identity, description,
+  /// stockNumber, storeMapping, condition, price, photos, detailUrl, freshness, lifecycle } },
+  /// each { verified, rule, asOf, sourceRecordId, rooftopId, reasons, evidence }.
+  fieldVerification    Json?
+  /// Derived: RECONCILED_BASIC | PENDING_RECONCILIATION (null until first computed).
+  reconciliationStatus String?
+  /// ON_LOT | IN_TRANSIT | UNKNOWN | MISSING | SOLD_OR_REMOVED (null until first computed).
+  lifecycleState       String?
+  /// Complete successful imports of this row's feed, in a row, that did not contain it.
+  consecutiveAbsences  Int     @default(0)
+  /// Staff-only evidence of what the feed row carried (hashes, counts, hosts — never published).
+  feedObserved         Json?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -446,6 +460,14 @@ model Conversation {
   appointments Appointment[]
   escalations  Escalation[]
 
+  /// Test traffic (docs/TEST_TRAFFIC.md): set at creation from a valid test-run token, or by an
+  /// audited manual classification. Never set by a heuristic or in bulk.
+  isSynthetic Boolean @default(false)
+  testRunId   String?
+
+  /// TEST_RUN (token at creation) | MANUAL (admin classification with evidence) | null (real)
+  trafficClass String?
+
   lastActivityAt DateTime @default(now())
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
@@ -477,6 +499,9 @@ model Message {
 
   /// Optional structured payload (vehicle cards, payment, etc.)
   metadata Json?
+
+  /// Copied from the conversation when the row is written (docs/TEST_TRAFFIC.md).
+  isSynthetic Boolean @default(false)
 
   createdAt DateTime @default(now())
 
@@ -549,6 +574,18 @@ model Lead {
   nextBestAction String?
 
   deliveries LeadDelivery[]
+
+  /// Test traffic (docs/TEST_TRAFFIC.md): set at creation from a valid test-run token, or by an
+  /// audited manual classification. Never set by a heuristic or in bulk.
+  isSynthetic Boolean @default(false)
+  testRunId   String?
+
+  /// Cross-conversation dedupe (docs/LEAD_DEDUPE.md): { department, intent, vehicleKey, requestKey }
+  dedupeFacts           Json?
+  /// Hint only — a lead that may be the same person/opportunity; never an automatic merge.
+  possibleDuplicateOfId String?
+  duplicateHint         String?
+  engagements           LeadEngagement[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -640,6 +677,11 @@ model Appointment {
   cancelReason      String?
   completedAt       DateTime?
 
+  /// Test traffic (docs/TEST_TRAFFIC.md): set at creation from a valid test-run token, or by an
+  /// audited manual classification. Never set by a heuristic or in bulk.
+  isSynthetic Boolean @default(false)
+  testRunId   String?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -722,14 +764,44 @@ model Escalation {
   summary  String?
   metadata Json?
 
+  /// Test traffic (docs/TEST_TRAFFIC.md): set at creation from a valid test-run token, or by an
+  /// audited manual classification. Never set by a heuristic or in bulk.
+  isSynthetic Boolean @default(false)
+  testRunId   String?
+
   notifiedAt DateTime?
   resolvedAt DateTime?
+
+  // --- closure-escalations: handoff queue (20261210130000) ---
+  department            EscalationDepartment         @default(GENERAL)
+  priority              EscalationPriority           @default(NORMAL)
+  /// Privacy-safe category derived from `reason` (SAFETY, COMPLAINT, CALLBACK, PURCHASE, ...)
+  reasonCategory        String?
+  assignedUserId        String?
+  /// Aggregate over EscalationNotification rows. In-app only => NOT_SENT + reason.
+  notificationStatus    EscalationNotificationStatus @default(NOT_SENT)
+  notificationReason    String?
+  notificationUpdatedAt DateTime?
+  acknowledgedById      String?
+  acknowledgedAt        DateTime?
+  /// Time-to-acknowledge target. NULL = no SLA (rows that predate the queue).
+  slaDueAt              DateTime?
+  slaBreachedAt         DateTime?
+  resolvedById          String?
+  resolutionNote        String?
+  /// Historical review: never auto-notified, auto-acknowledged or auto-closed.
+  needsManagerReview    Boolean                      @default(false)
+  reviewFlaggedAt       DateTime?
+  events                EscalationEvent[]
+  notifications         EscalationNotification[]
+  // --- end closure-escalations ---
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([tenantId, status])
   @@index([conversationId])
+  @@index([tenantId, needsManagerReview, status])
 }
 
 enum EscalationUrgency {
@@ -948,6 +1020,9 @@ model InventoryImportRun {
   downloadedAt     DateTime?
   validatedAt      DateTime?
 
+  /// Column names of the export header as received (names only, no row values).
+  headerColumns Json?
+
   startedAt   DateTime  @default(now())
   completedAt DateTime?
 
@@ -1027,6 +1102,8 @@ model PartsInquiry {
   installationRequested Boolean @default(false)
   installAppointmentId  String?
   provenance            Json?
+  /// closure-tekion: UNROUTED | DESTINATION_CONFIGURED. Null means the row predates the column.
+  routingState          String?
   idempotencyKey        String?
 
   createdAt DateTime @default(now())
@@ -1570,6 +1647,11 @@ model AnalyticsEvent {
   properties              Json?
   conversationExternalKey String?
   occurredAt              DateTime @default(now())
+
+  /// Test traffic (docs/TEST_TRAFFIC.md): set at creation from a valid test-run token, or by an
+  /// audited manual classification. Never set by a heuristic or in bulk.
+  isSynthetic Boolean @default(false)
+  testRunId   String?
 
   @@index([tenantId, eventType, occurredAt])
   @@index([tenantId, locationId, occurredAt])
@@ -2212,6 +2294,12 @@ model LeadDeliveryRoute {
   /// Default NONE (nothing is sent). No dealership has confirmed a protocol yet.
   appointmentUpdates LeadDeliveryAppointmentUpdates @default(NONE)
 
+  /// closure-delivery: set when the mail provider reports a hard bounce / complaint for this
+  /// destination. The route is NOT disabled; staff review and clear it. Codes only.
+  needsReview       Boolean   @default(false)
+  needsReviewAt     DateTime?
+  needsReviewReason String?
+
   deliveries LeadDelivery[]
 
   createdAt DateTime @default(now())
@@ -2255,14 +2343,20 @@ model LeadDelivery {
   /// A sandbox acknowledgement never counts as acknowledged for a live route.
   deliveryMode String?
 
-  providerName      String?
-  providerMessageId String?
-  providerRawStatus String?
+  providerName          String?
+  providerMessageId     String?
+  providerRawStatus     String?
   /// When the delivery monitor last asked the provider about this message (rotation, not evidence).
-  providerCheckedAt DateTime?
-  crmRecordRef      String?
-  payloadSha256     String?
-  payloadBytes      Int?
+  providerCheckedAt     DateTime?
+  /// closure-delivery: the provider's own message id (Resend `email_id`) — webhook lookup key.
+  providerEmailId       String?
+  /// closure-delivery: hard_bounce | soft_bounce | complaint | provider_failed (null = none).
+  providerFailureReason String?
+  /// closure-delivery: automatic re-sends after a retryable provider failure (capped).
+  providerRetryCount    Int       @default(0)
+  crmRecordRef          String?
+  payloadSha256         String?
+  payloadBytes          Int?
 
   blockedReason String?
   lastErrorCode String?
@@ -2285,6 +2379,11 @@ model LeadDelivery {
   events             LeadDeliveryEvent[]
   appointmentUpdates LeadAppointmentUpdate[]
 
+  /// Test traffic (docs/TEST_TRAFFIC.md): set at creation from a valid test-run token, or by an
+  /// audited manual classification. Never set by a heuristic or in bulk.
+  isSynthetic Boolean @default(false)
+  testRunId   String?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -2292,6 +2391,7 @@ model LeadDelivery {
   @@index([tenantId, status, createdAt])
   @@index([tenantId, locationId, status])
   @@index([leadId])
+  @@index([providerEmailId])
 }
 
 /// R8: per-route capability for appointment updates (proposed policy, default NONE).
@@ -2403,17 +2503,51 @@ model LeadDeliveryEvent {
   deliveryId String
   delivery   LeadDelivery @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
 
-  fromStatus LeadDeliveryStatus?
-  toStatus   LeadDeliveryStatus
-  reasonCode String?
-  evidence   Json?
+  fromStatus      LeadDeliveryStatus?
+  toStatus        LeadDeliveryStatus
+  reasonCode      String?
+  evidence        Json?
   /// "system" or a staff user id
-  actor      String              @default("system")
+  actor           String              @default("system")
+  /// closure-delivery: where the evidence came from — webhook | poll | system | staff.
+  source          String              @default("system")
+  /// closure-delivery: the provider's event id behind this row (null for internal steps).
+  providerEventId String?
 
   createdAt DateTime @default(now())
 
   @@index([deliveryId, createdAt])
   @@index([tenantId, createdAt])
+}
+
+/// closure-delivery: one row per signed provider webhook event (replay protection + audit).
+/// Holds ids, types and codes only — never a recipient address, subject or body.
+model ProviderWebhookEvent {
+  id String @id @default(cuid())
+
+  provider          String
+  /// The provider's unique delivery id (Resend: `svix-id`). Same on every retry of one event.
+  eventId           String
+  eventType         String
+  /// The provider's message id the event is about (Resend `email_id`), when present.
+  providerMessageId String?
+  /// Null until (unless) the event is matched to a delivery.
+  tenantId          String?
+  deliveryId        String?
+  /// applied | noop | ignored | pending | unmatched | unsupported
+  outcome           String
+  /// Typed detail (bounce class, failure code). Codes only.
+  detailCode        String?
+  retryable         Boolean   @default(false)
+  occurredAt        DateTime?
+  attempts          Int       @default(1)
+  receivedAt        DateTime  @default(now())
+  processedAt       DateTime?
+
+  @@unique([provider, eventId])
+  @@index([provider, receivedAt])
+  @@index([outcome, receivedAt])
+  @@index([tenantId, deliveryId])
 }
 
 // ───────────────────────────── AMQUR CRM Workforce — docs/CRM_WORKFORCE.md
@@ -3019,3 +3153,529 @@ model DealerKnowledgeEntry {
 
   @@index([tenantId, locationId, kind, status])
 }
+
+// ───────────────────────────── Client configuration (src/client-config) — migration
+// 20261210100000_client_config. Relation-less on purpose (like CrmWf*): no existing model is
+// altered. "Client" is DealerGroup; a dealership is Tenant; feature flags stay in
+// Tenant/Location.featureFlags; integration settings stay in IntegrationConnection.config;
+// lead destinations stay in LeadDeliveryRoute; client permissions stay in DealerGroupMembership.
+
+/// Operational record for a client (DealerGroup). One row per group.
+model ClientProfile {
+  id            String   @id @default(cuid())
+  dealerGroupId String   @unique
+  /// ONBOARDING | ACTIVE | SUSPENDED
+  status        String   @default("ACTIVE")
+  notes         String?
+  createdById   String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+/// A dealership's customer-facing identity (the dealer directory). Only `verified` rows are
+/// ever shown to customers. Phones live in DepartmentConfig.
+model DealershipProfile {
+  id              String    @id @default(cuid())
+  tenantId        String    @unique
+  /// The location these facts describe (null = the tenant's only/first location).
+  locationId      String?
+  /// Rooftop id in the truth source (e.g. cdjr-north). North and South are different rows.
+  rooftopId       String
+  sourceRecordId  String
+  displayName     String
+  sideOfTown      String    @default("")
+  brands          String[]  @default([])
+  address         String    @default("")
+  websitePlatform String    @default("")
+  /// { home, newInventory, usedInventory, ... } → https URL
+  links           Json      @default("{}")
+  /// Extra names a customer may use for this store (matched literally, never as a pattern).
+  aliases         String[]  @default([])
+  sortOrder       Int       @default(0)
+  source          String
+  /// YYYY-MM-DD the facts were confirmed in the source.
+  asOf            String
+  verified        Boolean   @default(false)
+  verifiedAt      DateTime?
+  verifiedById    String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([rooftopId])
+}
+
+/// Managed widget origins. Tenant.allowedOrigins stays the column the runtime enforces; it is
+/// re-projected from the enabled rows on every write.
+model WebsiteOrigin {
+  id          String   @id @default(cuid())
+  tenantId    String
+  /// Lower-cased scheme://host[:port]
+  origin      String
+  enabled     Boolean  @default(true)
+  note        String?
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([tenantId, origin])
+}
+
+/// Which inventory feed directory belongs to which dealership. Env still gates which feeds run.
+model InventoryFeedAssignment {
+  id          String   @id @default(cuid())
+  tenantId    String
+  locationId  String
+  /// VAUTO_SFTP
+  provider    String   @default("VAUTO_SFTP")
+  /// e.g. jeep_north/new
+  sourceKey   String
+  dealerId    String
+  remoteDir   String
+  /// new | used
+  condition   String
+  displayName String
+  enabled     Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([provider, sourceKey])
+  @@unique([provider, remoteDir])
+  @@index([tenantId])
+}
+
+/// Per-department phone + on/off for a rooftop. Hours stay in Location.departmentHours.
+model DepartmentConfig {
+  id             String   @id @default(cuid())
+  tenantId       String
+  locationId     String
+  /// SALES | SERVICE | PARTS
+  department     String
+  phone          String?
+  enabled        Boolean  @default(true)
+  rooftopId      String?
+  sourceRecordId String?
+  source         String?
+  asOf           String?
+  verified       Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([tenantId, locationId, department])
+}
+
+/// Escalation / handoff destination for a rooftop department. Address is AES-256-GCM encrypted
+/// (SecretVaultService). An unverified or disabled recipient is never returned for sending.
+model HandoffRecipient {
+  id                     String    @id @default(cuid())
+  tenantId               String
+  locationId             String
+  /// SALES | SERVICE | PARTS | ALL
+  department             String    @default("ALL")
+  /// EMAIL
+  channel                String    @default("EMAIL")
+  /// Role label, e.g. "Service desk" — not a person's name.
+  label                  String?
+  destinationCiphertext  String
+  destinationIv          String
+  destinationAuthTag     String
+  destinationFingerprint String
+  destinationMasked      String
+  enabled                Boolean   @default(true)
+  verified               Boolean   @default(false)
+  verifiedAt             DateTime?
+  verifiedById           String?
+  verificationEvidence   String?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  @@unique([tenantId, locationId, department, destinationFingerprint])
+  @@index([tenantId, locationId])
+}
+
+/// Field-level history of every configuration write. Secrets and PII are redacted before insert.
+model ConfigAudit {
+  id            String   @id @default(cuid())
+  tenantId      String?
+  dealerGroupId String?
+  actorUserId   String?
+  actorRole     String?
+  entity        String
+  entityId      String?
+  /// CREATE | UPDATE | DELETE | VERIFY | ENABLE | DISABLE | ONBOARD | SEED
+  action        String
+  /// [{ field, before, after }]
+  changes       Json
+  reason        String?
+  createdAt     DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+  @@index([dealerGroupId, createdAt])
+  @@index([entity, entityId])
+}
+
+// ───────────────────────── Test traffic + lead dedupe (feat/closure-traffic) ─────────────────────────
+
+enum TestRunPurpose {
+  EVALUATION
+  PRODUCTION_PROBE
+  QA
+  LOAD
+}
+
+/// A declared run of test traffic. Its signed token (never stored) marks conversations synthetic
+/// at creation. tenantId null = platform-wide (SUPER_ADMIN only).
+model TestRun {
+  id String @id @default(cuid())
+
+  label   String
+  purpose TestRunPurpose
+
+  /// null = platform-wide
+  tenantId String?
+
+  /// Isolated test lead destination (must also be on the TEST_LEAD_DESTINATIONS allow-list).
+  testLeadDestination String?
+
+  createdByUserId String?
+  createdAt       DateTime  @default(now())
+  expiresAt       DateTime
+  revokedAt       DateTime?
+  revokedByUserId String?
+
+  @@index([tenantId, createdAt])
+}
+
+/// One conversation's contact with an existing lead that did NOT become a new lead/delivery
+/// (suppressed duplicate), plus how it was resolved. History is never deleted by dedupe.
+model LeadEngagement {
+  id String @id @default(cuid())
+
+  tenantId   String
+  locationId String?
+
+  leadId String
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  conversationId String
+
+  /// SUPPRESSED_DUPLICATE
+  kind      String  @default("SUPPRESSED_DUPLICATE")
+  /// Why it was suppressed, e.g. same_contact_vehicle_intent_within_window
+  reason    String
+  /// phone | email | phone+email
+  matchedOn String
+  /// What was asked (department, intent, vehicle label) — no contact details.
+  summary   String?
+  /// The submitted lead fields, kept so an override can create the lead through the normal path.
+  snapshot  Json?
+
+  isSynthetic Boolean @default(false)
+
+  /// null while suppressed | DELIVER_ANYWAY | SPLIT | NEW_OPPORTUNITY
+  resolution       String?
+  resolvedAt       DateTime?
+  resolvedByUserId String?
+  /// The lead created when the engagement was resolved into its own lead.
+  resultLeadId     String?
+
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([tenantId, conversationId, leadId])
+  @@index([tenantId, resolution, createdAt])
+  @@index([leadId])
+  @@index([conversationId])
+}
+
+// ===== closure-escalations (20261210130000): handoff queue + internal alert system =====
+
+enum EscalationDepartment {
+  SALES
+  SERVICE
+  PARTS
+  GENERAL
+}
+
+enum EscalationPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum EscalationNotificationStatus {
+  NOT_SENT
+  QUEUED
+  SENT
+  DELIVERED
+  FAILED
+  SUPPRESSED
+}
+
+/// Full history of one escalation: who did what, when. No customer data in `detail`.
+model EscalationEvent {
+  id           String     @id @default(cuid())
+  tenantId     String
+  escalationId String
+  escalation   Escalation @relation(fields: [escalationId], references: [id], onDelete: Cascade)
+  /// CREATED | ASSIGNED | ACKNOWLEDGED | CLAIMED | PRIORITY_CHANGED | NOTE_ADDED | RESOLVED |
+  /// DISMISSED | NOTIFICATION_* | SLA_BREACHED | REVIEW_FLAGGED | REVIEW_OPENED | NOTIFY_TEAM ...
+  type         String
+  /// Staff user id, or null for the system.
+  actorUserId  String?
+  fromValue    String?
+  toValue      String?
+  /// Staff-written note (resolution note, internal note). Never a customer message.
+  note         String?
+  detail       Json?
+  createdAt    DateTime   @default(now())
+
+  @@index([escalationId, createdAt])
+  @@index([tenantId, createdAt])
+}
+
+/// Staff destination for handoff notifications. Used only when enabled AND verified by an ADMIN.
+/// Minimal table owned by the notification engine; the admin "handoff recipients" screen writes it.
+model EscalationRecipient {
+  id           String                @id @default(cuid())
+  tenantId     String
+  /// null = every location of the tenant
+  locationId   String?
+  /// null = every department
+  department   EscalationDepartment?
+  /// EMAIL | WEBHOOK
+  channel      String
+  /// Staff work e-mail address, or an https webhook URL. Never a customer address.
+  destination  String
+  label        String?
+  enabled      Boolean               @default(true)
+  verified     Boolean               @default(false)
+  verifiedById String?
+  verifiedAt   DateTime?
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+
+  @@index([tenantId, locationId, department])
+}
+
+/// One row per escalation + recipient: every external notification and its retries.
+model EscalationNotification {
+  id             String     @id @default(cuid())
+  tenantId       String
+  escalationId   String
+  escalation     Escalation @relation(fields: [escalationId], references: [id], onDelete: Cascade)
+  recipientId    String
+  /// EMAIL | WEBHOOK
+  channel        String
+  /// QUEUED | SENT | DELIVERED | FAILED
+  status         String     @default("QUEUED")
+  attemptCount   Int        @default(0)
+  nextAttemptAt  DateTime?
+  lastAttemptAt  DateTime?
+  /// Error class only (e.g. http_503, timeout, blocked_address) — never a payload.
+  lastErrorClass String?
+  completedAt    DateTime?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  @@unique([escalationId, recipientId])
+  @@index([status, nextAttemptAt])
+}
+
+/// Persistent operations incident. `dedupeKey` (code|scope|subject) is set while the incident
+/// is OPEN/ACKNOWLEDGED and cleared on RESOLVED, so a recurrence opens a new incident.
+model OpsAlert {
+  id              String             @id @default(cuid())
+  dedupeKey       String?            @unique
+  code            String
+  /// INFO | WARN | ERROR | CRITICAL
+  severity        String
+  /// watchdog | escalation
+  source          String             @default("watchdog")
+  /// null tenant = platform scope
+  tenantId        String?
+  locationId      String?
+  subject         String             @default("")
+  summary         String
+  /// Counts, ids and ages only. Never customer data.
+  details         Json?
+  firstSeenAt     DateTime           @default(now())
+  lastSeenAt      DateTime           @default(now())
+  /// Bumped when the incident opens, re-alerts, escalates or recovers: drives unread counts.
+  lastNotifiedAt  DateTime           @default(now())
+  occurrenceCount Int                @default(1)
+  /// OPEN | ACKNOWLEDGED | RESOLVED
+  status          String             @default("OPEN")
+  acknowledgedBy  String?
+  acknowledgedAt  DateTime?
+  resolvedAt      DateTime?
+  resolvedBy      String?
+  resolutionNote  String?
+  autoRecovered   Boolean            @default(false)
+  deliveries      OpsAlertDelivery[]
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  @@index([tenantId, status, lastSeenAt])
+  @@index([status, lastSeenAt])
+  @@index([code])
+}
+
+/// One row per alert + destination + kind; `attemptCount` counts every try.
+model OpsAlertDelivery {
+  id              String    @id @default(cuid())
+  alertId         String
+  alert           OpsAlert  @relation(fields: [alertId], references: [id], onDelete: Cascade)
+  /// IN_APP | WEBHOOK | ENV_WEBHOOK
+  destinationType String
+  /// OpsAlertDestination id, "env" for OPS_ALERT_WEBHOOK_URL, "in_app" for the notification center
+  destinationId   String
+  /// ALERT | REALERT | RECOVERY
+  kind            String    @default("ALERT")
+  /// PENDING | DELIVERED | FAILED | SKIPPED
+  status          String    @default("PENDING")
+  attemptCount    Int       @default(0)
+  lastErrorClass  String?
+  lastAttemptAt   DateTime?
+  nextAttemptAt   DateTime?
+  deliveredAt     DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([alertId])
+  @@index([status, nextAttemptAt])
+}
+
+/// External alert destination. Receives alerts only when enabled AND verified.
+model OpsAlertDestination {
+  id                 String    @id @default(cuid())
+  /// null = platform destination (SUPER_ADMIN only)
+  tenantId           String?
+  /// WEBHOOK
+  type               String    @default("WEBHOOK")
+  label              String
+  /// AES-256-GCM (SecretVault) — the URL may carry a token and is never returned by the API.
+  urlEnc             Json
+  urlHost            String
+  signingSecretEnc   Json
+  /// INFO | WARN | ERROR | CRITICAL
+  minSeverity        String    @default("WARN")
+  enabled            Boolean   @default(true)
+  verified           Boolean   @default(false)
+  verifiedBy         String?
+  verifiedAt         DateTime?
+  lastTestAt         DateTime?
+  lastTestOk         Boolean?
+  lastTestErrorClass String?
+  createdBy          String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@index([tenantId])
+}
+
+/// Per-user read cursor for the staff notification center.
+model OpsAlertUserState {
+  userId     String   @id
+  lastReadAt DateTime @default(now())
+}
+
+// ───────────────────────── closure-tekion (append-only block) ─────────────────────────
+
+/// One execution receipt per (rooftop, connector, operation, idempotency key). The stored
+/// receipt is what makes a connector call idempotent across processes and restarts.
+model CrmConnectorReceipt {
+  id                String    @id @default(cuid())
+  tenantId          String
+  locationId        String
+  connectorKey      String
+  operation         String
+  idempotencyKey    String
+  /// DRAFT | REQUESTED | QUEUED | SENT | ACCEPTED | DELIVERED | CRM_MATCHED | CONFIRMED | FAILED | UNCERTAIN
+  status            String
+  /// LIVE VERIFIED | SANDBOX VERIFIED | DEMO | BLOCKED | NOT TESTED
+  statusLabel       String
+  providerReference String?
+  reason            String?
+  evidenceSource    String
+  attempts          Int       @default(1)
+  /// How many times an UNCERTAIN outcome was retried after a definite not-found read-back (max 1).
+  reconcileRetries  Int       @default(0)
+  receipt           Json
+  /// Typed result payload. Provider references only — no customer contact data.
+  data              Json?
+  requestedAt       DateTime
+  completedAt       DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@unique([tenantId, locationId, connectorKey, operation, idempotencyKey])
+  @@index([tenantId, locationId, status])
+}
+
+/// One BDC workflow run (Sales / Service / Parts): intake → lookup → draft → approval →
+/// execute → receipt. The step log is the audit trail shown in the console.
+model CrmWfWorkflowRun {
+  id             String    @id @default(cuid())
+  tenantId       String
+  locationId     String
+  /// SALES | SERVICE | PARTS
+  department     String
+  workflowKey    String
+  connectorKey   String
+  /// INTAKE | LOOKUP | DRAFT | AWAITING_APPROVAL | EXECUTING | DONE | BLOCKED | REJECTED | UNCERTAIN
+  status         String
+  /// OBSERVE | ASSIST | SUPERVISED | CONTROLLED_AUTONOMOUS at the time the run started
+  mode           String
+  idempotencyKey String
+  /// Staff-only intake (may hold customer contact data; never logged or exported).
+  intake         Json
+  lookup         Json?
+  draft          Json?
+  /// [{ step, status, at, detail, receipt? }]
+  steps          Json
+  blockedReason  String?
+  approvedById   String?
+  approvedAt     DateTime?
+  createdById    String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, locationId, status])
+}
+
+/// A service concern captured in chat while service scheduling is off (or as a fallback).
+/// It is a REQUEST for the service team — never an appointment, estimate or diagnosis.
+model ServiceInquiry {
+  id             String   @id @default(cuid())
+  tenantId       String
+  locationId     String?
+  conversationId String?
+  concern        String
+  vin            String?
+  vehicleYear    Int?
+  vehicleMake    String?
+  vehicleModel   String?
+  /// The customer's own words ("Tuesday morning") — not a slot and not confirmed.
+  preferredTime  String?
+  customerName   String?
+  customerPhone  String?
+  customerEmail  String?
+  /// REQUESTED | PENDING_STAFF | CONTACTED | CLOSED | CANCELLED
+  status         String   @default("REQUESTED")
+  /// UNROUTED | DESTINATION_CONFIGURED — whether a verified service destination existed at capture.
+  routingState   String   @default("UNROUTED")
+  routingReason  String?
+  provenance     Json?
+  idempotencyKey String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, locationId, status])
+  @@index([conversationId])
+}
+

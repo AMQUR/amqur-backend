@@ -1,3 +1,4 @@
+import { syntheticStamp } from '../test-traffic/traffic-context';
 import {
   BadRequestException,
   ConflictException,
@@ -391,7 +392,8 @@ export class AppointmentService {
     if (
       input.type === 'SERVICE' &&
       input.conversationId &&
-      appointment.status === AppointmentStatus.REQUESTED
+      appointment.status === AppointmentStatus.REQUESTED &&
+      !appointment.isSynthetic
     ) {
       await this.notifyServiceAdvisor(appointment).catch(() => undefined);
     }
@@ -401,7 +403,8 @@ export class AppointmentService {
     let providerFailure: string | undefined;
     let provider: ProviderConfirmation | undefined;
     let final = appointment;
-    if (requestedAt) {
+    // Test traffic stays a REQUEST: it is never booked with a real scheduling provider.
+    if (requestedAt && !appointment.isSynthetic) {
       const scheduler = await this.registry.resolve(
         input.tenantId,
         input.locationId,
@@ -535,6 +538,7 @@ export class AppointmentService {
     return this.prisma.$transaction(async (tx) => {
       const row = await tx.appointment.create({
         data: {
+          ...syntheticStamp(),
           tenantId: input.tenantId,
           locationId: input.locationId ?? null,
           conversationId: input.conversationId ?? null,
@@ -1479,6 +1483,7 @@ export class AppointmentService {
     const need = row.serviceType ? ` · ${row.serviceType}` : '';
     await this.prisma.escalation.create({
       data: {
+        ...syntheticStamp(),
         tenantId: row.tenantId,
         locationId: row.locationId,
         conversationId: row.conversationId,

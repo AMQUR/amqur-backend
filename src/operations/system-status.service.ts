@@ -61,17 +61,26 @@ export class SystemStatusService {
       this.watchdog.feedHealth(scope, now, cfg),
       this.prisma.leadDelivery.groupBy({
         by: ['status'],
-        where: { ...where, createdAt: { gte: since } },
+        where: { ...where, isSynthetic: false, createdAt: { gte: since } },
         _count: { _all: true },
       }),
       this.prisma.leadDelivery.findFirst({
-        where: { ...where, status: { in: [...NON_TERMINAL] } },
+        where: {
+          ...where,
+          isSynthetic: false,
+          status: { in: [...NON_TERMINAL] },
+        },
         orderBy: { queuedAt: 'asc' },
         select: { id: true, status: true, queuedAt: true },
       }),
       this.state.get(RESEND_MONITOR_STATE_KEY),
       this.prisma.escalation.aggregate({
-        where: { ...where, status: 'OPEN', notifiedAt: null },
+        where: {
+          ...where,
+          isSynthetic: false,
+          status: 'OPEN',
+          notifiedAt: null,
+        },
         _count: { _all: true },
         _min: { createdAt: true },
       }),

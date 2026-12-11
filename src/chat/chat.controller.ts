@@ -38,6 +38,12 @@ import { rateLimit } from '../common/rate-limits';
 import { createHash } from 'crypto';
 import { ConfigCacheService } from '../cache/config-cache.service';
 import { AnalyticsService } from '../analytics/analytics.service';
+import { TestRunService } from '../test-traffic/test-run.service';
+import { TEST_RUN_HEADER } from '../test-traffic/test-run-token';
+import {
+  setTurnSynthetic,
+  withTrafficScope,
+} from '../test-traffic/traffic-context';
 
 /** Widget turns allowed per client address. Env-tunable; the test profile is effectively open. */
 export function visitorTurnCaps(env: NodeJS.ProcessEnv = process.env): {
@@ -60,7 +66,10 @@ import { clientIp } from '../common/guards/throttle-tracker';
 type ChatRequest = {
   ip?: string;
   ips?: string[];
-  headers?: { authorization?: string };
+  headers?: { authorization?: string } & Record<
+    string,
+    string | string[] | undefined
+  >;
   user?: {
     role?: string;
     sub?: string;
@@ -86,6 +95,7 @@ export class ChatController {
     private readonly metrics: MetricsService,
     private readonly cache: ConfigCacheService,
     private readonly analytics: AnalyticsService,
+    private readonly testRuns: TestRunService,
   ) {}
 
   /**
@@ -152,22 +162,35 @@ export class ChatController {
       onStatus?: Parameters<ChatService['chat']>[0]['onStatus'],
       onTextDelta?: Parameters<ChatService['chat']>[0]['onTextDelta'],
     ) => {
-      const res = await this.chatService.chat({
-        message: body.message ?? '',
-        action: body.action,
-        vin: body.vin,
-        language: body.language,
-        pageContext: body.pageContext,
-        lead: body.lead,
-        appointment: body.appointment,
-        rooftopRef: body.rooftopRef,
-        onStatus,
-        onTextDelta,
-        tenantId: user.tenantId!,
-        locationId: user.locationId,
-        userId: conversationKey,
-        role: user.role!,
-      });
+      // Test traffic (docs/TEST_TRAFFIC.md): a valid X-AMQUR-Test-Run token marks a conversation
+      // CREATED by this turn as synthetic. An absent or invalid token changes nothing, and the
+      // answer is the same either way — no error, no hint that a token was looked at.
+      const testRun = isWidget
+        ? await this.testRuns.resolveForChat(
+            user.tenantId!,
+            req.headers?.[TEST_RUN_HEADER],
+          )
+        : null;
+      const res = await withTrafficScope(
+        () =>
+          this.chatService.chat({
+            message: body.message ?? '',
+            action: body.action,
+            vin: body.vin,
+            language: body.language,
+            pageContext: body.pageContext,
+            lead: body.lead,
+            appointment: body.appointment,
+            rooftopRef: body.rooftopRef,
+            onStatus,
+            onTextDelta,
+            tenantId: user.tenantId!,
+            locationId: user.locationId,
+            userId: conversationKey,
+            role: user.role!,
+          }),
+        testRun,
+      );
       return {
         ...res,
         conversationId: isWidget ? conversationKey : undefined,
@@ -202,17 +225,25 @@ export class ChatController {
     )
       ? body.conversationId!
       : null;
-    void this.analytics.trackEvent(
-      user.tenantId,
-      user.locationId ?? null,
-      'handoff_click',
-      {
-        storeId: body.storeId,
-        linkKey: body.linkKey,
-        call: body.linkKey.startsWith('call'),
-      },
-      conversationKey,
+    const tenantId = user.tenantId;
+    const testRun = await this.testRuns.resolveForChat(
+      tenantId,
+      req.headers?.[TEST_RUN_HEADER],
     );
+    withTrafficScope(() => {
+      setTurnSynthetic(testRun);
+      void this.analytics.trackEvent(
+        tenantId,
+        user.locationId ?? null,
+        'handoff_click',
+        {
+          storeId: body.storeId,
+          linkKey: body.linkKey,
+          call: body.linkKey.startsWith('call'),
+        },
+        conversationKey,
+      );
+    });
     this.metrics.increment(`chat.handoff_click.${body.linkKey}`);
   }
 

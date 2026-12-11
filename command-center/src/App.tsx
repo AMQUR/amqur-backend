@@ -33,6 +33,9 @@ import { ToolApprovals } from './pages/ToolApprovals';
 import { LeadDeliveries } from './pages/LeadDeliveries';
 import { Funnel } from './pages/Funnel';
 import { CrmWorkforce } from './pages/CrmWorkforce';
+import { ClientAdmin } from './pages/ClientAdmin';
+import { AlertCenter } from './pages/AlertCenter';
+import { InventoryReconciliation } from './pages/InventoryReconciliation';
 
 const NAV: Array<{ id: string; label: string; roles?: string[] }> = [
   { id: 'home', label: 'Today' },
@@ -63,6 +66,9 @@ const NAV: Array<{ id: string; label: string; roles?: string[] }> = [
   { id: 'lead-deliveries', label: 'Lead deliveries (CRM)' },
   { id: 'crm-workforce', label: 'CRM Workforce' },
   { id: 'ops', label: 'Delivery failures', roles: ['SUPER_ADMIN', 'ADMIN', 'MANAGER'] },
+  { id: 'clients', label: 'Clients', roles: ['SUPER_ADMIN', 'ADMIN', 'MANAGER'] },
+  { id: 'alerts', label: 'Alert center', roles: ['SUPER_ADMIN', 'ADMIN', 'MANAGER', 'STAFF'] },
+  { id: 'reconciliation', label: 'Inventory reconciliation' },
   { id: 'group', label: 'Group overview' },
   { id: 'security', label: 'Security' },
 ];
@@ -158,6 +164,9 @@ function Shell(props: { route: string; go: (r: string) => void; role: string; na
         {route === 'integrations' && <Integrations />}
         {route === 'settings' && <Settings locationId={locationId} />}
         {route === 'ops' && <Ops />}
+        {route === 'clients' && <ClientAdmin />}
+        {route === 'alerts' && <AlertCenter />}
+        {route === 'reconciliation' && <InventoryReconciliation locationId={locationId} />}
         {route === 'group' && <Group />}
         {route === 'spotlights' && <Spotlights locationId={locationId} />}
         {route === 'security' && <Security required={props.enrollRequired} />}

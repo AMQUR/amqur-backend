@@ -1,5 +1,5 @@
 import { PrismaService } from '../prisma/prisma.service';
-import { DIAL_DIFFERENCE_FEED_SOURCES } from '../integrations/vauto/dial-difference-feed-map';
+import { activeFeedSources } from '../integrations/vauto/dial-difference-feed-map';
 
 export type FeedState =
   | 'ARRIVING'
@@ -41,7 +41,7 @@ export async function feedStatusForStore(
   const configuredAge = Number(process.env.AMQUR_VAUTO_MAX_SOURCE_AGE_MINUTES);
   const freshnessPolicyMinutes =
     Number.isFinite(configuredAge) && configuredAge > 0 ? configuredAge : null;
-  const expected = DIAL_DIFFERENCE_FEED_SOURCES.filter(
+  const expected = activeFeedSources().filter(
     (f) => f.tenantSlug === loc.tenant.slug && f.locationSlug === loc.slug,
   );
   const feeds = await Promise.all(

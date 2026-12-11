@@ -109,11 +109,15 @@ export class InventoryService {
 
       const existing = await db.vehicle.findUnique({
         where: { tenantId_vin: { tenantId, vin } },
-        select: { status: true, explicitSoldEvidence: true },
+        select: { status: true, explicitSoldEvidence: true, rawSource: true },
       });
       const keepExplicitSold =
         existing?.status === VehicleStatus.SOLD &&
         Boolean(existing.explicitSoldEvidence?.trim());
+      // A staff quarantine (reason recorded on the row) survives feed upserts until release.
+      const keepManualQuarantine =
+        existing?.status === VehicleStatus.QUARANTINED &&
+        manualQuarantineReason(existing.rawSource) !== null;
 
       await db.vehicle.upsert({
         where: {
@@ -138,7 +142,7 @@ export class InventoryService {
           condition: v.condition ?? undefined,
           locationId,
           // Never resurrect an explicitly evidenced SOLD row from a feed reappearance alone.
-          ...(keepExplicitSold
+          ...(keepExplicitSold || keepManualQuarantine
             ? {}
             : {
                 status: meta?.status ?? VehicleStatus.AVAILABLE,
@@ -280,13 +284,83 @@ export class InventoryService {
     reason: string;
   }) {
     const vin = params.vin.toUpperCase().trim();
-    return this.prisma.vehicle.updateMany({
+    const reason = params.reason.trim().slice(0, 200);
+    if (!reason) throw new Error('quarantine_reason_required');
+    const rows = await this.prisma.vehicle.findMany({
       where: { tenantId: params.tenantId, vin },
-      data: {
-        status: VehicleStatus.QUARANTINED,
-        freshnessState: InventoryFreshnessState.UNAVAILABLE,
-        rawSource: { quarantineReason: params.reason.slice(0, 200) },
-      },
+      select: { id: true, rawSource: true },
     });
+    for (const row of rows) {
+      const prior =
+        row.rawSource &&
+        typeof row.rawSource === 'object' &&
+        !Array.isArray(row.rawSource)
+          ? (row.rawSource as Record<string, unknown>)
+          : {};
+      await this.prisma.vehicle.update({
+        where: { id: row.id },
+        data: {
+          status: VehicleStatus.QUARANTINED,
+          freshnessState: InventoryFreshnessState.UNAVAILABLE,
+          rawSource: { ...prior, quarantineReason: reason },
+        },
+      });
+    }
+    return { count: rows.length };
   }
+
+  /**
+   * Authorized release of a manual quarantine. Computed quarantine (no recorded reason)
+   * is left to reconciliation. Status returns to pending confirmation, never AVAILABLE.
+   */
+  async releaseQuarantine(params: {
+    tenantId: string;
+    vin: string;
+    resolution: string;
+  }) {
+    const vin = params.vin.toUpperCase().trim();
+    const resolution = params.resolution.trim().slice(0, 200);
+    if (!resolution) throw new Error('quarantine_resolution_required');
+    const rows = await this.prisma.vehicle.findMany({
+      where: {
+        tenantId: params.tenantId,
+        vin,
+        status: VehicleStatus.QUARANTINED,
+      },
+      select: { id: true, rawSource: true },
+    });
+    let released = 0;
+    for (const row of rows) {
+      if (manualQuarantineReason(row.rawSource) === null) continue;
+      const prior =
+        row.rawSource &&
+        typeof row.rawSource === 'object' &&
+        !Array.isArray(row.rawSource)
+          ? (row.rawSource as Record<string, unknown>)
+          : {};
+      const rest = { ...prior };
+      delete rest.quarantineReason;
+      await this.prisma.vehicle.update({
+        where: { id: row.id },
+        data: {
+          status: VehicleStatus.PENDING_RECONCILIATION,
+          freshnessState: InventoryFreshnessState.DEGRADED,
+          rawSource: {
+            ...rest,
+            quarantineReleasedAt: new Date().toISOString(),
+            quarantineResolution: resolution,
+          },
+        },
+      });
+      released += 1;
+    }
+    return { count: released };
+  }
+}
+
+function manualQuarantineReason(rawSource: unknown): string | null {
+  if (!rawSource || typeof rawSource !== 'object' || Array.isArray(rawSource))
+    return null;
+  const reason = (rawSource as Record<string, unknown>).quarantineReason;
+  return typeof reason === 'string' && reason.trim() ? reason.trim() : null;
 }

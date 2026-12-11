@@ -7,6 +7,8 @@
  * North (jeep_north) and South (cdjr_south) must never be conflated.
  */
 
+import { Logger } from '@nestjs/common';
+
 export type DialDifferenceCondition = 'new' | 'used';
 
 export type DialDifferenceFeedSource = {
@@ -118,13 +120,71 @@ export const DIAL_DIFFERENCE_FEED_SOURCES: readonly DialDifferenceFeedSource[] =
     },
   ] as const;
 
+const fallbackLogger = new Logger('VAutoFeedMap');
+const warned = new Set<string>();
+
+let overlay: {
+  sources: DialDifferenceFeedSource[];
+  disabledKeys: ReadonlySet<string>;
+} | null = null;
+
+/**
+ * Publish the database feed assignments (ConfigResolverService). `disabledKeys` are
+ * assignments an operator switched off: they are known keys but never active, and the built-in
+ * entry does not come back for them. Null restores the built-in map.
+ */
+export function setFeedSourceOverlay(
+  next: {
+    sources: DialDifferenceFeedSource[];
+    disabledKeys?: Iterable<string>;
+  } | null,
+): void {
+  overlay = next
+    ? { sources: next.sources, disabledKeys: new Set(next.disabledKeys ?? []) }
+    : null;
+}
+
+/**
+ * The feed map the runtime uses: database assignments first; a built-in source with no
+ * database row stays active as a fallback (WARN once), so a deploy cannot stop a live feed.
+ */
+export function activeFeedSources(): readonly DialDifferenceFeedSource[] {
+  const db = new Map((overlay?.sources ?? []).map((s) => [s.feedSourceKey, s]));
+  const out: DialDifferenceFeedSource[] = [];
+  for (const s of DIAL_DIFFERENCE_FEED_SOURCES) {
+    const row = db.get(s.feedSourceKey);
+    if (row) {
+      out.push(row);
+      db.delete(s.feedSourceKey);
+      continue;
+    }
+    if (overlay?.disabledKeys.has(s.feedSourceKey)) continue;
+    if (!warned.has(s.feedSourceKey)) {
+      warned.add(s.feedSourceKey);
+      fallbackLogger.warn(
+        `No database feed assignment for '${s.feedSourceKey}': using the built-in feed map fallback`,
+      );
+    }
+    out.push(s);
+  }
+  return [...out, ...db.values()];
+}
+
+/** Every key an operator may name in env scope, including switched-off assignments. */
+function isKnownFeedKey(key: string): boolean {
+  return (
+    !!overlay?.disabledKeys.has(key) ||
+    activeFeedSources().some((s) => s.feedSourceKey === key)
+  );
+}
+
 export function feedSourceByKey(
   key: string,
 ): DialDifferenceFeedSource | undefined {
-  return DIAL_DIFFERENCE_FEED_SOURCES.find((s) => s.feedSourceKey === key);
+  return activeFeedSources().find((s) => s.feedSourceKey === key);
 }
 
-/** Reject path traversal and anything outside the ten allowlisted directories. */
+/** Reject path traversal and anything outside the allowlisted feed directories. */
 export function assertAllowedRemotePath(remotePath: string): string {
   const normalized = remotePath.replace(/\\/g, '/');
   if (
@@ -134,7 +194,7 @@ export function assertAllowedRemotePath(remotePath: string): string {
   ) {
     throw new Error('sftp_path_rejected');
   }
-  const allowed = DIAL_DIFFERENCE_FEED_SOURCES.some(
+  const allowed = activeFeedSources().some(
     (s) =>
       normalized === s.remoteDir || normalized.startsWith(`${s.remoteDir}/`),
   );
@@ -149,13 +209,13 @@ export function selectDialDifferenceSources(
 ): DialDifferenceFeedSource[] {
   const scope = configured?.split(',').map((key) => key.trim());
   if (!scope && requireScope) throw new Error('vauto_source_scope_required');
-  if (scope?.some((key) => !feedSourceByKey(key))) {
+  if (scope?.some((key) => !isKnownFeedKey(key))) {
     throw new Error('vauto_source_scope_invalid');
   }
-  if (requested?.some((key) => !feedSourceByKey(key))) {
+  if (requested?.some((key) => !isKnownFeedKey(key))) {
     throw new Error('vauto_requested_source_invalid');
   }
-  return DIAL_DIFFERENCE_FEED_SOURCES.filter(
+  return activeFeedSources().filter(
     ({ feedSourceKey }) =>
       (!scope || scope.includes(feedSourceKey)) &&
       (!requested || requested.includes(feedSourceKey)),

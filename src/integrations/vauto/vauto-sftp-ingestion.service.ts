@@ -1,5 +1,5 @@
 import { isProductionTier } from '../../config/deployment-tier';
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   InventoryFreshnessState,
@@ -21,7 +21,7 @@ import {
 import { MetricsService } from '../../observability/metrics.service';
 import { OpsAlertService } from '../../observability/ops-alert.service';
 import {
-  DIAL_DIFFERENCE_FEED_SOURCES,
+  activeFeedSources,
   type DialDifferenceFeedSource,
   feedSourceByKey,
   selectDialDifferenceSources,
@@ -31,6 +31,9 @@ import { SftpGoClient } from './sftp/sftpgo-client';
 import type { InventorySftpTransport } from './sftp/sftp-transport';
 import type { InventoryFeedFormat } from '../core/inventory-feed.provider';
 import { validateNormalizedFeedVehicles } from './feed-record-validation';
+import { InventoryReconciliationService } from '../../inventory-reconciliation/inventory-reconciliation.service';
+import { headerColumnNames } from '../../inventory-reconciliation/feed-evidence';
+import type { FeedObserved } from '../../inventory-reconciliation/feed-evidence';
 
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
 
@@ -58,6 +61,8 @@ export type SftpIngestResult = {
   rejected?: number;
   missing?: number;
   checksum?: string;
+  /** VINs taken over from the store's other feed after that feed stopped listing them. */
+  ownershipTransfers?: number;
 };
 
 /**
@@ -75,6 +80,9 @@ export class VAutoSftpIngestionService {
     private readonly inventory: InventoryService,
     private readonly metrics: MetricsService,
     private readonly opsAlerts: OpsAlertService,
+    /** Field-level verification; absent in narrow unit tests, always wired in the app. */
+    @Optional()
+    private readonly reconciliation?: InventoryReconciliationService,
   ) {}
 
   isEnabled(): boolean {
@@ -114,7 +122,7 @@ export class VAutoSftpIngestionService {
       hostConfigured: Boolean(
         (this.config.get<string>('AMQUR_VAUTO_SFTP_HOST') ?? '').trim(),
       ),
-      feedSourceCount: DIAL_DIFFERENCE_FEED_SOURCES.length,
+      feedSourceCount: activeFeedSources().length,
     };
   }
 
@@ -346,6 +354,12 @@ export class VAutoSftpIngestionService {
           previous?.checksum === file.checksumSha256 &&
           previous.sourceModifiedAt?.getTime() === sourceModifiedAt.getTime()
         ) {
+          // Verification is recomputed from stored data only, and only rows that changed are
+          // written: this is how units imported before field verification get backfilled.
+          if (!dryRun && this.reconciliation)
+            await this.reconciliation.recomputeTenant(db, tenant.id, {
+              onlyIfChanged: true,
+            });
           return {
             feedSourceKey,
             status: dryRun ? 'DRY_RUN' : 'SUCCEEDED',
@@ -427,6 +441,14 @@ export class VAutoSftpIngestionService {
             status: true,
           },
         });
+        // Same VIN in the store's New and Used feeds: the feed that listed it first keeps it
+        // and the later export is rejected whole — unless the first feed has stopped listing
+        // it (MISSING / REMOVED_FROM_LISTING), in which case the unit moves to this feed.
+        const released = (vehicle: (typeof current)[number]) =>
+          vehicle.locationId === location.id &&
+          vehicle.feedSourceKey !== feedSourceKey &&
+          (vehicle.status === VehicleStatus.MISSING ||
+            vehicle.status === VehicleStatus.REMOVED_FROM_LISTING);
         const incoming = new Set(vehicles.map((vehicle) => vehicle.vin));
         const currentSource = current.filter(
           (vehicle) =>
@@ -437,6 +459,7 @@ export class VAutoSftpIngestionService {
           current.some(
             (vehicle) =>
               incoming.has(vehicle.vin) &&
+              !released(vehicle) &&
               (vehicle.locationId !== location.id ||
                 vehicle.feedSourceKey !== feedSourceKey),
           )
@@ -477,6 +500,9 @@ export class VAutoSftpIngestionService {
             .length,
           checksum: file.checksumSha256,
           anomalies,
+          ownershipTransfers: current.filter(
+            (vehicle) => incoming.has(vehicle.vin) && released(vehicle),
+          ).length,
         };
         receipt = {
           ...receipt,
@@ -485,6 +511,7 @@ export class VAutoSftpIngestionService {
           rejectedCount: result.rejected,
           validatedAt: new Date(),
           anomalyFlags: anomalies,
+          headerColumns: headerColumnNames(records),
         };
         if (anomalies.length || dryRun) {
           return {
@@ -504,6 +531,49 @@ export class VAutoSftpIngestionService {
               : null,
           },
         });
+        // What each row carried for price, photos, detail page and lot status. Stored as
+        // hashes and counts; a value is published only when its field verifies AND the
+        // matching publish switch is on.
+        const rawByVin = new Map<string, Record<string, unknown>>();
+        for (const row of records as Array<Record<string, unknown>>) {
+          const rowVin = String(row.VIN ?? row.vin ?? row.Vin ?? '')
+            .toUpperCase()
+            .trim();
+          if (rowVin && !rawByVin.has(rowVin)) rawByVin.set(rowVin, row);
+        }
+        const evidence = this.reconciliation
+          ? await this.reconciliation.evidenceForImport(db, {
+              tenantId: tenant.id,
+              rows: vehicles.flatMap((vehicle) => {
+                const raw = rawByVin.get(vehicle.vin);
+                return raw ? [{ vin: vehicle.vin, raw }] : [];
+              }),
+              importRunId: run.id,
+            })
+          : null;
+        const config = this.reconciliation?.config();
+        const publishable = vehicles.map((vehicle) => {
+          const row = evidence?.get(vehicle.vin);
+          if (!row || !config) return vehicle;
+          const o = row.observed;
+          const priceVerified =
+            o.priceHash !== null &&
+            o.priceInBounds === true &&
+            (o.priceStableImports >= config.priceStableImports ||
+              o.priceChangedWithTimestamp);
+          return {
+            ...vehicle,
+            price:
+              this.publishPrices() && priceVerified
+                ? row.publishable.price
+                : undefined,
+            msrp:
+              this.publishPrices() && priceVerified
+                ? row.publishable.msrp
+                : undefined,
+            photos: this.publishPhotos() ? row.publishable.photos : undefined,
+          };
+        });
         if (duplicateContent) {
           // A republished identical export can advance the provider timestamp only.
           await db.vehicle.updateMany({
@@ -514,7 +584,7 @@ export class VAutoSftpIngestionService {
           await this.inventory.upsertVehicles(
             tenant.id,
             location.id,
-            vehicles,
+            publishable,
             {
               source: `vauto_sftp:${feedSourceKey}`,
               importRunId: run.id,
@@ -532,6 +602,25 @@ export class VAutoSftpIngestionService {
             feedSourceKey,
             snapshotStartedAt: run.startedAt,
             tx: db,
+          });
+        }
+        // Complete, accepted import: record what it observed and re-verify the store's units.
+        // Rejected, failed and partial imports return before this point and change nothing.
+        if (this.reconciliation) {
+          await this.reconciliation.recomputeTenant(db, tenant.id, {
+            importContext: {
+              locationId: location.id,
+              feedSourceKey,
+              runId: run.id,
+              sourceCondition: source.condition,
+              presentVins: incoming,
+              evidence: new Map<string, FeedObserved>(
+                [...(evidence ?? new Map())].map(([vin, row]) => [
+                  vin,
+                  row.observed,
+                ]),
+              ),
+            },
           });
         }
         await db.inventoryImportRun.update({
