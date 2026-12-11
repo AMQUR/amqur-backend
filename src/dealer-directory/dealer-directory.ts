@@ -20,6 +20,8 @@
  *    which holds the official link.
  *  - Store hours are not on file: the directions link goes to the store's own page.
  */
+import { Logger } from '@nestjs/common';
+
 export const DEALER_DIRECTORY_SOURCE =
   'dial-auto-group-platform/src/stores/config.ts' as const;
 export const DEALER_DIRECTORY_AS_OF = '2026-11-12' as const;
@@ -49,8 +51,10 @@ export type DealerStore = {
   phones: { sales: string; service: string; parts: string };
   websitePlatform: string;
   links: Partial<Record<DealerLinkKey, string>>;
-  source: typeof DEALER_DIRECTORY_SOURCE;
-  asOf: typeof DEALER_DIRECTORY_AS_OF;
+  /** Extra names a customer may use for this store (database-configured stores). */
+  aliases?: string[];
+  source: string;
+  asOf: string;
   verified: true;
 };
 
@@ -185,24 +189,77 @@ const DIAL_STORES: DealerStore[] = [
   }),
 ];
 
-const GROUPS: Array<{ groupSiteSlug: string; stores: DealerStore[] }> = [
-  { groupSiteSlug: 'dial-auto-group', stores: DIAL_STORES },
-];
+/**
+ * The directory as it was hard-coded before it moved to the database (DealershipProfile +
+ * DepartmentConfig, src/client-config). Kept ONLY as the fallback for a store that has no
+ * database row yet, so a deploy can never leave a live installation without its directory.
+ */
+export const STATIC_DEALER_GROUPS: ReadonlyArray<{
+  groupSiteSlug: string;
+  stores: readonly DealerStore[];
+}> = [{ groupSiteSlug: 'dial-auto-group', stores: DIAL_STORES }];
+
+/** A group of stores as published by the config resolver from the database. */
+export type DealerDirectoryGroup = {
+  /** Slugs that open the whole group (dealer group slug, group-site tenant slug). */
+  groupKeys: string[];
+  stores: DealerStore[];
+};
+
+const fallbackLogger = new Logger('DealerDirectory');
+const warned = new Set<string>();
+function warnFallback(slug: string) {
+  if (warned.has(slug)) return;
+  if (warned.size > 500) warned.clear();
+  warned.add(slug);
+  fallbackLogger.warn(
+    `No database dealership profile for '${slug}': using the built-in directory fallback`,
+  );
+}
+
+let overlay: DealerDirectoryGroup[] | null = null;
+
+const hostSet = new Set<string>();
+const phoneSet = new Set<string>();
+function rebuildSets() {
+  hostSet.clear();
+  phoneSet.clear();
+  const all = [
+    ...STATIC_DEALER_GROUPS.flatMap((g) => g.stores),
+    ...(overlay ?? []).flatMap((g) => g.stores),
+  ];
+  for (const s of all) {
+    for (const u of Object.values(s.links)) {
+      try {
+        hostSet.add(new URL(u).hostname);
+      } catch {
+        /* a malformed link is never offered */
+      }
+    }
+    for (const p of Object.values(s.phones)) {
+      const d = p.replace(/\D/g, '');
+      if (d.length === 10) phoneSet.add(d);
+    }
+  }
+}
+
+/**
+ * Publish the database directory (ConfigResolverService). Null restores the built-in fallback.
+ * Stores passed here must already be verified.
+ */
+export function setDealerDirectoryOverlay(
+  groups: DealerDirectoryGroup[] | null,
+): void {
+  overlay = groups;
+  rebuildSets();
+}
 
 /** Hosts a directory link may point at. A card never carries a URL outside this set. */
-export const DEALER_DIRECTORY_HOSTS: ReadonlySet<string> = new Set(
-  GROUPS.flatMap((g) => g.stores)
-    .flatMap((s) => Object.values(s.links))
-    .map((u) => new URL(u).hostname),
-);
+export const DEALER_DIRECTORY_HOSTS: ReadonlySet<string> = hostSet;
 
 /** Every store phone in the directory, digits only (10 digits). */
-export const DEALER_DIRECTORY_PHONE_DIGITS: ReadonlySet<string> = new Set(
-  GROUPS.flatMap((g) => g.stores)
-    .flatMap((s) => Object.values(s.phones))
-    .map((p) => p.replace(/\D/g, ''))
-    .filter((p) => p.length === 10),
-);
+export const DEALER_DIRECTORY_PHONE_DIGITS: ReadonlySet<string> = phoneSet;
+rebuildSets();
 
 export type DealerDirectoryView = {
   /** The store this conversation belongs to; null on the group site. */
@@ -215,12 +272,48 @@ export type DealerDirectoryView = {
 export function dealerDirectoryFor(
   tenantSlug: string,
 ): DealerDirectoryView | null {
-  for (const g of GROUPS) {
-    if (g.groupSiteSlug === tenantSlug) return { self: null, group: g.stores };
-    const self = g.stores.find((s) => s.tenantSlug === tenantSlug);
-    if (self) return { self, group: g.stores };
+  for (const g of overlay ?? []) {
+    const self = g.stores.find((s) => s.tenantSlug === tenantSlug) ?? null;
+    if (!self && !g.groupKeys.includes(tenantSlug)) continue;
+    return { self, group: withStaticSiblings(g) };
+  }
+  return staticDealerDirectoryFor(tenantSlug, true);
+}
+
+/** The built-in directory only (parity tests, seeding). Never reads the database overlay. */
+export function staticDealerDirectoryFor(
+  tenantSlug: string,
+  warn = false,
+): DealerDirectoryView | null {
+  for (const g of STATIC_DEALER_GROUPS) {
+    const self = g.stores.find((s) => s.tenantSlug === tenantSlug) ?? null;
+    if (!self && g.groupSiteSlug !== tenantSlug) continue;
+    if (warn) warnFallback(tenantSlug);
+    return { self, group: [...g.stores] };
   }
   return null;
+}
+
+/**
+ * A database group that is (part of) a built-in group keeps the built-in order, and a built-in
+ * store that has no database row yet stays listed from the fallback.
+ */
+function withStaticSiblings(g: DealerDirectoryGroup): DealerStore[] {
+  const stat = STATIC_DEALER_GROUPS.find(
+    (s) =>
+      g.groupKeys.includes(s.groupSiteSlug) ||
+      s.stores.some((x) => g.stores.some((y) => y.tenantSlug === x.tenantSlug)),
+  );
+  if (!stat) return g.stores;
+  const bySlug = new Map(g.stores.map((s) => [s.tenantSlug, s]));
+  const out: DealerStore[] = [];
+  for (const s of stat.stores) {
+    const db = bySlug.get(s.tenantSlug);
+    if (!db) warnFallback(s.tenantSlug);
+    out.push(db ?? s);
+    bySlug.delete(s.tenantSlug);
+  }
+  return [...out, ...bySlug.values()];
 }
 
 const STORE_WORDS: Array<{ ids: string[]; re: RegExp }> = [
@@ -262,8 +355,27 @@ export function storesNamedIn(
       for (const id of w.ids) hit.add(id);
     }
   }
+  // A store the built-in words do not know (database-configured) is named by its own name,
+  // an alias or a brand, matched as literal words — never as a stored pattern.
+  for (const d of stores) {
+    if (BUILT_IN_STORE_IDS.has(d.sourceRecordId)) continue;
+    const terms = [d.name, ...(d.aliases ?? []), ...d.brands]
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 3);
+    if (terms.some((t) => literalWord(t).test(message)))
+      hit.add(d.sourceRecordId);
+  }
   return stores.filter((d) => hit.has(d.sourceRecordId));
 }
+
+const BUILT_IN_STORE_IDS: ReadonlySet<string> = new Set(
+  STORE_WORDS.flatMap((w) => w.ids),
+);
+const literalWord = (t: string) =>
+  new RegExp(
+    `(?<![A-Za-z0-9])${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9])`,
+    'i',
+  );
 
 export type DealerFocus =
   | 'new'

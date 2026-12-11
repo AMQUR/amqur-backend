@@ -9,7 +9,7 @@ import {
   OpsAlertSeverity,
 } from '../observability/ops-alert.service';
 import { OpsStateStore } from '../observability/ops-state.store';
-import { DIAL_DIFFERENCE_FEED_SOURCES } from '../integrations/vauto/dial-difference-feed-map';
+import { activeFeedSources } from '../integrations/vauto/dial-difference-feed-map';
 import { RESEND_MONITOR_STATE_KEY } from '../integrations/adf/resend-delivery-monitor.service';
 
 export const WORKER_HEARTBEAT_KEY = 'worker.heartbeat';
@@ -482,9 +482,7 @@ export class OpsWatchdogService {
     const tenants = await this.prisma.tenant.findMany({
       where: {
         slug: {
-          in: [
-            ...new Set(DIAL_DIFFERENCE_FEED_SOURCES.map((f) => f.tenantSlug)),
-          ],
+          in: [...new Set(activeFeedSources().map((f) => f.tenantSlug))],
         },
         ...(scope.tenantId ? { id: scope.tenantId } : {}),
       },
@@ -492,9 +490,7 @@ export class OpsWatchdogService {
     });
     if (!tenants.length) return [];
     const bySlug = new Map(tenants.map((t) => [t.slug, t.id]));
-    let feeds = DIAL_DIFFERENCE_FEED_SOURCES.filter((f) =>
-      bySlug.has(f.tenantSlug),
-    );
+    let feeds = activeFeedSources().filter((f) => bySlug.has(f.tenantSlug));
     if (scope.locationId) {
       const loc = await this.prisma.location.findFirst({
         where: { id: scope.locationId, ...this.where(scope, false) },

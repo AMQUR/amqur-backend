@@ -3019,3 +3019,162 @@ model DealerKnowledgeEntry {
 
   @@index([tenantId, locationId, kind, status])
 }
+
+// ───────────────────────────── Client configuration (src/client-config) — migration
+// 20261210100000_client_config. Relation-less on purpose (like CrmWf*): no existing model is
+// altered. "Client" is DealerGroup; a dealership is Tenant; feature flags stay in
+// Tenant/Location.featureFlags; integration settings stay in IntegrationConnection.config;
+// lead destinations stay in LeadDeliveryRoute; client permissions stay in DealerGroupMembership.
+
+/// Operational record for a client (DealerGroup). One row per group.
+model ClientProfile {
+  id            String   @id @default(cuid())
+  dealerGroupId String   @unique
+  /// ONBOARDING | ACTIVE | SUSPENDED
+  status        String   @default("ACTIVE")
+  notes         String?
+  createdById   String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+/// A dealership's customer-facing identity (the dealer directory). Only `verified` rows are
+/// ever shown to customers. Phones live in DepartmentConfig.
+model DealershipProfile {
+  id              String    @id @default(cuid())
+  tenantId        String    @unique
+  /// The location these facts describe (null = the tenant's only/first location).
+  locationId      String?
+  /// Rooftop id in the truth source (e.g. cdjr-north). North and South are different rows.
+  rooftopId       String
+  sourceRecordId  String
+  displayName     String
+  sideOfTown      String    @default("")
+  brands          String[]  @default([])
+  address         String    @default("")
+  websitePlatform String    @default("")
+  /// { home, newInventory, usedInventory, ... } → https URL
+  links           Json      @default("{}")
+  /// Extra names a customer may use for this store (matched literally, never as a pattern).
+  aliases         String[]  @default([])
+  sortOrder       Int       @default(0)
+  source          String
+  /// YYYY-MM-DD the facts were confirmed in the source.
+  asOf            String
+  verified        Boolean   @default(false)
+  verifiedAt      DateTime?
+  verifiedById    String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([rooftopId])
+}
+
+/// Managed widget origins. Tenant.allowedOrigins stays the column the runtime enforces; it is
+/// re-projected from the enabled rows on every write.
+model WebsiteOrigin {
+  id          String   @id @default(cuid())
+  tenantId    String
+  /// Lower-cased scheme://host[:port]
+  origin      String
+  enabled     Boolean  @default(true)
+  note        String?
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([tenantId, origin])
+}
+
+/// Which inventory feed directory belongs to which dealership. Env still gates which feeds run.
+model InventoryFeedAssignment {
+  id          String   @id @default(cuid())
+  tenantId    String
+  locationId  String
+  /// VAUTO_SFTP
+  provider    String   @default("VAUTO_SFTP")
+  /// e.g. jeep_north/new
+  sourceKey   String
+  dealerId    String
+  remoteDir   String
+  /// new | used
+  condition   String
+  displayName String
+  enabled     Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([provider, sourceKey])
+  @@unique([provider, remoteDir])
+  @@index([tenantId])
+}
+
+/// Per-department phone + on/off for a rooftop. Hours stay in Location.departmentHours.
+model DepartmentConfig {
+  id             String   @id @default(cuid())
+  tenantId       String
+  locationId     String
+  /// SALES | SERVICE | PARTS
+  department     String
+  phone          String?
+  enabled        Boolean  @default(true)
+  rooftopId      String?
+  sourceRecordId String?
+  source         String?
+  asOf           String?
+  verified       Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([tenantId, locationId, department])
+}
+
+/// Escalation / handoff destination for a rooftop department. Address is AES-256-GCM encrypted
+/// (SecretVaultService). An unverified or disabled recipient is never returned for sending.
+model HandoffRecipient {
+  id                     String    @id @default(cuid())
+  tenantId               String
+  locationId             String
+  /// SALES | SERVICE | PARTS | ALL
+  department             String    @default("ALL")
+  /// EMAIL
+  channel                String    @default("EMAIL")
+  /// Role label, e.g. "Service desk" — not a person's name.
+  label                  String?
+  destinationCiphertext  String
+  destinationIv          String
+  destinationAuthTag     String
+  destinationFingerprint String
+  destinationMasked      String
+  enabled                Boolean   @default(true)
+  verified               Boolean   @default(false)
+  verifiedAt             DateTime?
+  verifiedById           String?
+  verificationEvidence   String?
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  @@unique([tenantId, locationId, department, destinationFingerprint])
+  @@index([tenantId, locationId])
+}
+
+/// Field-level history of every configuration write. Secrets and PII are redacted before insert.
+model ConfigAudit {
+  id            String   @id @default(cuid())
+  tenantId      String?
+  dealerGroupId String?
+  actorUserId   String?
+  actorRole     String?
+  entity        String
+  entityId      String?
+  /// CREATE | UPDATE | DELETE | VERIFY | ENABLE | DISABLE | ONBOARD | SEED
+  action        String
+  /// [{ field, before, after }]
+  changes       Json
+  reason        String?
+  createdAt     DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+  @@index([dealerGroupId, createdAt])
+  @@index([entity, entityId])
+}

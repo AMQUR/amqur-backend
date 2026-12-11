@@ -75,7 +75,7 @@ import {
   type StaffInventorySearch,
 } from '../chat/engines/inventory.engine';
 import { VAutoSftpIngestionService } from '../integrations/vauto/vauto-sftp-ingestion.service';
-import { DIAL_DIFFERENCE_FEED_SOURCES } from '../integrations/vauto/dial-difference-feed-map';
+import { activeFeedSources } from '../integrations/vauto/dial-difference-feed-map';
 import { assignableStaffWhere } from '../leads/round-robin';
 
 type Scope = { tenantId: string; locationId: string | null };
@@ -234,7 +234,7 @@ export class OperationsService {
         displayName: string;
       }
     >();
-    for (const src of DIAL_DIFFERENCE_FEED_SOURCES) {
+    for (const src of activeFeedSources()) {
       latestByFeed.set(src.feedSourceKey, {
         status: 'NEVER_RUN',
         startedAt: null,

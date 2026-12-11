@@ -21,7 +21,7 @@ import {
 import { MetricsService } from '../../observability/metrics.service';
 import { OpsAlertService } from '../../observability/ops-alert.service';
 import {
-  DIAL_DIFFERENCE_FEED_SOURCES,
+  activeFeedSources,
   type DialDifferenceFeedSource,
   feedSourceByKey,
   selectDialDifferenceSources,
@@ -114,7 +114,7 @@ export class VAutoSftpIngestionService {
       hostConfigured: Boolean(
         (this.config.get<string>('AMQUR_VAUTO_SFTP_HOST') ?? '').trim(),
       ),
-      feedSourceCount: DIAL_DIFFERENCE_FEED_SOURCES.length,
+      feedSourceCount: activeFeedSources().length,
     };
   }
 
