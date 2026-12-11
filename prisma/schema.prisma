@@ -1102,6 +1102,8 @@ model PartsInquiry {
   installationRequested Boolean @default(false)
   installAppointmentId  String?
   provenance            Json?
+  /// closure-tekion: UNROUTED | DESTINATION_CONFIGURED. Null means the row predates the column.
+  routingState          String?
   idempotencyKey        String?
 
   createdAt DateTime @default(now())
@@ -3579,3 +3581,101 @@ model OpsAlertUserState {
   userId     String   @id
   lastReadAt DateTime @default(now())
 }
+
+// ───────────────────────── closure-tekion (append-only block) ─────────────────────────
+
+/// One execution receipt per (rooftop, connector, operation, idempotency key). The stored
+/// receipt is what makes a connector call idempotent across processes and restarts.
+model CrmConnectorReceipt {
+  id                String    @id @default(cuid())
+  tenantId          String
+  locationId        String
+  connectorKey      String
+  operation         String
+  idempotencyKey    String
+  /// DRAFT | REQUESTED | QUEUED | SENT | ACCEPTED | DELIVERED | CRM_MATCHED | CONFIRMED | FAILED | UNCERTAIN
+  status            String
+  /// LIVE VERIFIED | SANDBOX VERIFIED | DEMO | BLOCKED | NOT TESTED
+  statusLabel       String
+  providerReference String?
+  reason            String?
+  evidenceSource    String
+  attempts          Int       @default(1)
+  /// How many times an UNCERTAIN outcome was retried after a definite not-found read-back (max 1).
+  reconcileRetries  Int       @default(0)
+  receipt           Json
+  /// Typed result payload. Provider references only — no customer contact data.
+  data              Json?
+  requestedAt       DateTime
+  completedAt       DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@unique([tenantId, locationId, connectorKey, operation, idempotencyKey])
+  @@index([tenantId, locationId, status])
+}
+
+/// One BDC workflow run (Sales / Service / Parts): intake → lookup → draft → approval →
+/// execute → receipt. The step log is the audit trail shown in the console.
+model CrmWfWorkflowRun {
+  id             String    @id @default(cuid())
+  tenantId       String
+  locationId     String
+  /// SALES | SERVICE | PARTS
+  department     String
+  workflowKey    String
+  connectorKey   String
+  /// INTAKE | LOOKUP | DRAFT | AWAITING_APPROVAL | EXECUTING | DONE | BLOCKED | REJECTED | UNCERTAIN
+  status         String
+  /// OBSERVE | ASSIST | SUPERVISED | CONTROLLED_AUTONOMOUS at the time the run started
+  mode           String
+  idempotencyKey String
+  /// Staff-only intake (may hold customer contact data; never logged or exported).
+  intake         Json
+  lookup         Json?
+  draft          Json?
+  /// [{ step, status, at, detail, receipt? }]
+  steps          Json
+  blockedReason  String?
+  approvedById   String?
+  approvedAt     DateTime?
+  createdById    String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, locationId, status])
+}
+
+/// A service concern captured in chat while service scheduling is off (or as a fallback).
+/// It is a REQUEST for the service team — never an appointment, estimate or diagnosis.
+model ServiceInquiry {
+  id             String   @id @default(cuid())
+  tenantId       String
+  locationId     String?
+  conversationId String?
+  concern        String
+  vin            String?
+  vehicleYear    Int?
+  vehicleMake    String?
+  vehicleModel   String?
+  /// The customer's own words ("Tuesday morning") — not a slot and not confirmed.
+  preferredTime  String?
+  customerName   String?
+  customerPhone  String?
+  customerEmail  String?
+  /// REQUESTED | PENDING_STAFF | CONTACTED | CLOSED | CANCELLED
+  status         String   @default("REQUESTED")
+  /// UNROUTED | DESTINATION_CONFIGURED — whether a verified service destination existed at capture.
+  routingState   String   @default("UNROUTED")
+  routingReason  String?
+  provenance     Json?
+  idempotencyKey String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, locationId, status])
+  @@index([conversationId])
+}
+
