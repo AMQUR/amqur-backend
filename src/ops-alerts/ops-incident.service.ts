@@ -8,6 +8,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { resolveLocationScope } from '../common/decorators/current-user.decorator';
 import { OpsStateStore } from '../observability/ops-state.store';
 import { OpsAlertDestinationService } from './ops-alert-destination.service';
 import {
@@ -46,6 +47,10 @@ export type ListAlertsQuery = {
 };
 
 const ACTIVE = ['OPEN', 'ACKNOWLEDGED'];
+/** External deliveries per sweep, how many run at once, and when a sweep stops starting more. */
+export const DELIVERY_SWEEP_LIMIT = 20;
+export const DELIVERY_SWEEP_CONCURRENCY = 5;
+export const DELIVERY_SWEEP_BUDGET_MS = 20_000;
 const DEFAULT_REALERT_MS = 60 * 60_000;
 
 /**
@@ -291,9 +296,11 @@ export class OpsIncidentService {
             destinationId: t.id,
             kind,
             status: 'PENDING',
+            // Queued, not sent here: `deliverDue` posts it, bounded and off the incident path,
+            // so a slow receiver can never hold up storing or resolving incidents.
+            nextAttemptAt: now,
           },
         });
-        await this.attempt(row.id, alert, t.id, kind, 0, now);
       }
     } catch {
       // The incident itself is stored; a delivery bookkeeping failure must not undo that.
@@ -364,42 +371,57 @@ export class OpsIncidentService {
     });
   }
 
-  /** Retry failed external deliveries whose back-off has elapsed. Returns how many were tried. */
-  async retryDue(now: Date = new Date()): Promise<number> {
+  /**
+   * Post queued external deliveries and retry failed ones whose back-off has elapsed.
+   * Bounded three ways so it cannot stall the caller: at most DELIVERY_SWEEP_LIMIT rows, at most
+   * DELIVERY_SWEEP_CONCURRENCY in flight, and no new batch after DELIVERY_SWEEP_BUDGET_MS (each
+   * post has its own wall-clock deadline). Whatever is left waits for the next sweep.
+   * Returns how many were tried.
+   */
+  async deliverDue(
+    now: Date = new Date(),
+    budgetMs: number = DELIVERY_SWEEP_BUDGET_MS,
+  ): Promise<number> {
     const due = await this.prisma.opsAlertDelivery.findMany({
       where: {
         destinationType: 'WEBHOOK',
-        status: 'FAILED',
+        status: { in: ['PENDING', 'FAILED'] },
         attemptCount: { lt: DELIVERY_MAX_ATTEMPTS },
         nextAttemptAt: { lte: now },
       },
       orderBy: { nextAttemptAt: 'asc' },
-      take: 25,
+      take: DELIVERY_SWEEP_LIMIT,
       include: { alert: true },
     });
-    for (const d of due) {
-      try {
-        await this.attempt(
-          d.id,
-          d.alert,
-          d.destinationId,
-          d.kind,
-          d.attemptCount,
-          now,
-        );
-      } catch {
-        this.logger.warn('ops_alert_delivery_retry_failed');
-      }
+    const started = Date.now();
+    let tried = 0;
+    for (let i = 0; i < due.length; i += DELIVERY_SWEEP_CONCURRENCY) {
+      if (Date.now() - started >= budgetMs) break;
+      const batch = due.slice(i, i + DELIVERY_SWEEP_CONCURRENCY);
+      tried += batch.length;
+      await Promise.all(
+        batch.map((d) =>
+          this.attempt(
+            d.id,
+            d.alert,
+            d.destinationId,
+            d.kind,
+            d.attemptCount,
+            now,
+          ).catch(() => this.logger.warn('ops_alert_delivery_failed')),
+        ),
+      );
     }
-    return due.length;
+    return tried;
   }
 
   // ---------------------------------------------------------------- reads (staff)
 
   /**
-   * Rows a viewer may see. SUPER_ADMIN: everything, or one tenant. ADMIN/MANAGER: their tenant.
-   * STAFF bound to a store: that store's alerts only. Platform incidents (no tenant) are only
-   * ever visible to SUPER_ADMIN.
+   * Rows a viewer may see. SUPER_ADMIN: everything, or one tenant. ADMIN: their tenant.
+   * MANAGER and STAFF: the store on their token only. An unbound manager or staff member has
+   * no authorized location and is refused — never the whole tenant. Platform incidents
+   * (no tenant) are only ever visible to SUPER_ADMIN.
    */
   scopeWhere(
     viewer: AlertViewer,
@@ -409,13 +431,13 @@ export class OpsIncidentService {
       return requestedTenantId ? { tenantId: requestedTenantId } : {};
     if (requestedTenantId && requestedTenantId !== viewer.tenantId)
       throw new ForbiddenException('Cross-tenant access denied');
-    if (viewer.role === 'ADMIN' || viewer.role === 'MANAGER')
-      return { tenantId: viewer.tenantId };
-    if (viewer.role === 'STAFF')
-      return {
-        tenantId: viewer.tenantId,
-        ...(viewer.locationId ? { locationId: viewer.locationId } : {}),
-      };
+    if (viewer.role === 'ADMIN') return { tenantId: viewer.tenantId };
+    if (viewer.role === 'MANAGER' || viewer.role === 'STAFF') {
+      const locationId = resolveLocationScope(viewer);
+      if (!locationId)
+        throw new ForbiddenException('Location binding required');
+      return { tenantId: viewer.tenantId, locationId };
+    }
     throw new ForbiddenException('Staff role required');
   }
 

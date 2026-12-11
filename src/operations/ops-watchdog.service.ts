@@ -174,6 +174,13 @@ export class OpsWatchdogService {
             cfg,
             synced?.get(incidentDedupeKey(conditionToIncident(stale))),
           );
+        // With the worker down this replica is the only process left to post the alert.
+        if (this.incidents)
+          await this.incidents
+            .deliverDue(now)
+            .catch(() =>
+              this.metrics.increment('ops.watchdog.delivery_failed'),
+            );
         return;
       }
       await this.beat();
@@ -207,9 +214,6 @@ export class OpsWatchdogService {
         .catch(() =>
           this.metrics.increment('ops.watchdog.health_write_failed'),
         );
-      await this.incidents
-        .retryDue(now)
-        .catch(() => this.metrics.increment('ops.watchdog.retry_failed'));
     }
     let raised = 0;
     for (const c of conditions)
@@ -222,6 +226,11 @@ export class OpsWatchdogService {
         )
       )
         raised++;
+    // Last, and bounded: external posts must never delay the incident record or the log lines.
+    if (this.incidents)
+      await this.incidents
+        .deliverDue(now)
+        .catch(() => this.metrics.increment('ops.watchdog.delivery_failed'));
     this.metrics.increment('ops.watchdog.ticks');
     if (raised) this.metrics.increment('ops.watchdog.raised', raised);
     return { conditions: conditions.length, raised };

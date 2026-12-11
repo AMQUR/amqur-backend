@@ -695,7 +695,7 @@ describe('OpsWatchdogService incidents', () => {
       ),
     })),
     recordWatchdogHealth: jest.fn().mockResolvedValue(undefined),
-    retryDue: jest.fn().mockResolvedValue(0),
+    deliverDue: jest.fn().mockResolvedValue(0),
     recordEnvDelivery: jest.fn().mockResolvedValue(undefined),
   });
   const escalations = [
@@ -728,7 +728,7 @@ describe('OpsWatchdogService incidents', () => {
     expect(checks.map((c) => c.name)).toContain('escalation_unnotified');
     expect(checks.every((c) => c.ok)).toBe(true);
     expect(inc.recordWatchdogHealth).toHaveBeenCalledWith(checks, NOW);
-    expect(inc.retryDue).toHaveBeenCalledWith(NOW);
+    expect(inc.deliverDue).toHaveBeenCalledWith(NOW);
   });
 
   it('reports a failed check as not ok so its incidents are never auto-resolved', async () => {

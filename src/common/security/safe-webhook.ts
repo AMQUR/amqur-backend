@@ -10,7 +10,8 @@ import { isPrivateAddress } from './safe-fetch';
  *  - the host is resolved and EVERY address must be public; the request is then pinned to the
  *    validated address (custom `lookup`), so a second DNS answer cannot move it (rebinding)
  *  - redirects are never followed: any 3xx is a failure
- *  - hard timeout and a response size cap (the body is discarded, never returned or logged)
+ *  - a wall-clock deadline for the whole exchange (not just an idle timeout) and a response
+ *    size cap (the body is discarded, never returned or logged)
  *
  * Results carry an error CLASS only (`http_503`, `timeout`, `blocked_address` …), never the
  * URL, a header or any response text.
@@ -143,82 +144,95 @@ export type PinnedPost = (input: {
 }) => Promise<WebhookPostResult>;
 
 /** The real network call: connection pinned to the validated address, no redirects. */
-export const pinnedHttpsPost: PinnedPost = (input) =>
-  new Promise<WebhookPostResult>((done) => {
-    let settled = false;
-    const finish = (r: WebhookPostResult) => {
-      if (settled) return;
-      settled = true;
-      done(r);
-    };
-    const req = https.request(
-      {
-        method: 'POST',
-        protocol: 'https:',
-        hostname: input.url.hostname.replace(/^\[|\]$/g, ''),
-        port: input.url.port || 443,
-        path: `${input.url.pathname}${input.url.search}`,
-        headers: {
-          ...input.headers,
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(input.body),
-          'User-Agent': 'amqur-alerts/1',
+export const createPinnedPost =
+  (request: typeof https.request = https.request): PinnedPost =>
+  (input) =>
+    new Promise<WebhookPostResult>((done) => {
+      let settled = false;
+      const finish = (r: WebhookPostResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(wallClock);
+        done(r);
+      };
+      // The socket `timeout` below only fires when the connection goes idle. A receiver that
+      // drips one byte at a time never goes idle, so the whole exchange also has a hard deadline
+      // counted from the moment the request starts.
+      const wallClock = setTimeout(() => {
+        finish({ ok: false, errorClass: 'timeout', retryable: true });
+        req.destroy();
+      }, input.timeoutMs);
+      wallClock.unref?.();
+      const req = request(
+        {
+          method: 'POST',
+          protocol: 'https:',
+          hostname: input.url.hostname.replace(/^\[|\]$/g, ''),
+          port: input.url.port || 443,
+          path: `${input.url.pathname}${input.url.search}`,
+          headers: {
+            ...input.headers,
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(input.body),
+            'User-Agent': 'amqur-alerts/1',
+          },
+          // Pin: whatever name the URL carries, connect only to the address already validated.
+          lookup: (_host, _opts, cb) =>
+            (
+              cb as (
+                err: NodeJS.ErrnoException | null,
+                address: string,
+                family: number,
+              ) => void
+            )(null, input.address.address, input.address.family),
+          timeout: input.timeoutMs,
+          agent: false,
         },
-        // Pin: whatever name the URL carries, connect only to the address already validated.
-        lookup: (_host, _opts, cb) =>
-          (
-            cb as (
-              err: NodeJS.ErrnoException | null,
-              address: string,
-              family: number,
-            ) => void
-          )(null, input.address.address, input.address.family),
-        timeout: input.timeoutMs,
-        agent: false,
-      },
-      (res) => {
-        const status = res.statusCode ?? 0;
-        let seen = 0;
-        res.on('data', (chunk: Buffer) => {
-          seen += chunk.length;
-          if (seen > input.maxResponseBytes) {
-            req.destroy();
-            finish({
-              ok: false,
-              errorClass: 'response_too_large',
-              retryable: false,
-            });
-          }
-        });
-        res.on('end', () => {
-          if (status >= 200 && status < 300) finish({ ok: true, status });
-          else if (status >= 300 && status < 400)
-            finish({
-              ok: false,
-              errorClass: 'redirect_refused',
-              retryable: false,
-            });
-          else
-            finish({
-              ok: false,
-              errorClass: `http_${status}`,
-              retryable: status >= 500 || status === 408 || status === 429,
-            });
-        });
-        res.on('error', () =>
-          finish({ ok: false, errorClass: 'network_error', retryable: true }),
-        );
-      },
-    );
-    req.on('timeout', () => {
-      req.destroy();
-      finish({ ok: false, errorClass: 'timeout', retryable: true });
+        (res) => {
+          const status = res.statusCode ?? 0;
+          let seen = 0;
+          res.on('data', (chunk: Buffer) => {
+            seen += chunk.length;
+            if (seen > input.maxResponseBytes) {
+              req.destroy();
+              finish({
+                ok: false,
+                errorClass: 'response_too_large',
+                retryable: false,
+              });
+            }
+          });
+          res.on('end', () => {
+            if (status >= 200 && status < 300) finish({ ok: true, status });
+            else if (status >= 300 && status < 400)
+              finish({
+                ok: false,
+                errorClass: 'redirect_refused',
+                retryable: false,
+              });
+            else
+              finish({
+                ok: false,
+                errorClass: `http_${status}`,
+                retryable: status >= 500 || status === 408 || status === 429,
+              });
+          });
+          res.on('error', () =>
+            finish({ ok: false, errorClass: 'network_error', retryable: true }),
+          );
+        },
+      );
+      req.on('timeout', () => {
+        req.destroy();
+        finish({ ok: false, errorClass: 'timeout', retryable: true });
+      });
+      req.on('error', () =>
+        finish({ ok: false, errorClass: 'network_error', retryable: true }),
+      );
+      req.end(input.body);
     });
-    req.on('error', () =>
-      finish({ ok: false, errorClass: 'network_error', retryable: true }),
-    );
-    req.end(input.body);
-  });
+
+export const pinnedHttpsPost: PinnedPost = createPinnedPost();
 
 /** Validate, resolve, pin and POST. Never throws. */
 export async function safeWebhookPost(

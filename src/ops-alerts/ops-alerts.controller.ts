@@ -104,7 +104,8 @@ export class OpsAlertsController {
     return this.incidents.markRead(u);
   }
 
-  @Roles('SUPER_ADMIN', 'ADMIN', 'MANAGER')
+  /** Platform-wide: one watchdog serves every tenant, so its health is not a tenant's to read. */
+  @Roles('SUPER_ADMIN')
   @Get('watchdog-health')
   watchdogHealth(@CurrentUser() u: AuthUser) {
     assertStaffRole(u);

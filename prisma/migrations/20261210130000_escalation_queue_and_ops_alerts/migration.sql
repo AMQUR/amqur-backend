@@ -225,3 +225,12 @@ UPDATE "Escalation"
 UPDATE "Escalation"
    SET "notificationStatus" = 'SENT', "notificationReason" = 'legacy_crm_webhook'
  WHERE "notifiedAt" IS NOT NULL AND "notificationReason" IS NULL;
+
+-- Open handoffs that were never sent become an internal review queue. No notification is sent.
+UPDATE "Escalation"
+   SET "needsManagerReview" = true,
+       "reviewFlaggedAt" = CURRENT_TIMESTAMP,
+       "notificationStatus" = 'SUPPRESSED',
+       "notificationReason" = 'historical_item_awaiting_manager_review'
+ WHERE "status" IN ('OPEN', 'ACKNOWLEDGED', 'IN_PROGRESS')
+   AND "notifiedAt" IS NULL;

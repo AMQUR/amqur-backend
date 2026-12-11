@@ -1,7 +1,13 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { MemoryTable } from '../../test/helpers/memory-db';
 import { OpsAlertDestinationService } from './ops-alert-destination.service';
-import { OpsIncidentService } from './ops-incident.service';
+import {
+  DELIVERY_SWEEP_CONCURRENCY,
+  DELIVERY_SWEEP_LIMIT,
+  OpsIncidentService,
+} from './ops-incident.service';
+import { OpsAlertsController } from './ops-alerts.controller';
+import { ROLES_KEY } from '../common/decorators/roles.decorator';
 import {
   AlertViewer,
   incidentDedupeKey,
@@ -72,7 +78,7 @@ function setup(env: Record<string, string> = {}) {
       })),
     },
   };
-  // retryDue() joins the alert; the fake table has no relations.
+  // deliverDue() joins the alert; the fake table has no relations.
   const rawFindMany = prisma.opsAlertDelivery.findMany;
   prisma.opsAlertDelivery.findMany = jest.fn(async (args: any) => {
     const rows = await rawFindMany(args);
@@ -311,7 +317,7 @@ describe('OpsIncidentService incidents', () => {
     expect((await s.incidents.upsert(cond(), later(61), HOUR)).notified).toBe(
       true,
     );
-    await s.incidents.acknowledge(managerA, alert.id, later(62));
+    await s.incidents.acknowledge(adminA, alert.id, later(62));
     expect((await s.incidents.upsert(cond(), later(200), HOUR)).notified).toBe(
       false,
     );
@@ -419,6 +425,55 @@ describe('OpsIncidentService tenant isolation and roles', () => {
     expect(scopes(await s.incidents.list(staffA1))).toEqual(['tA/lA1']);
   });
 
+  it('a store-bound manager is confined to their store; an unbound one is refused', async () => {
+    const s = await seeded();
+    const bound: AlertViewer = { ...managerA, locationId: 'lA2' };
+    expect(scopes(await s.incidents.list(bound))).toEqual(['tA/lA2']);
+    expect(await s.incidents.unreadCount(bound)).toMatchObject({
+      unread: 1,
+      active: 1,
+    });
+    const otherStore = s.prisma.opsAlert.rows.find(
+      (a) => a.locationId === 'lA1',
+    )!;
+    const tenantWide = s.prisma.opsAlert.rows.find(
+      (a) => a.tenantId === 'tA' && !a.locationId,
+    )!;
+    for (const id of [otherStore.id, tenantWide.id]) {
+      await expect(s.incidents.get(bound, id)).rejects.toThrow(
+        'Alert not found',
+      );
+      await expect(s.incidents.acknowledge(bound, id)).rejects.toThrow(
+        'Alert not found',
+      );
+      await expect(s.incidents.resolve(bound, id, 'not mine')).rejects.toThrow(
+        'Alert not found',
+      );
+    }
+    await expect(s.incidents.list(managerA)).rejects.toThrow(
+      'Location binding required',
+    );
+    // ADMIN stays tenant-wide even when the token carries a store.
+    expect(
+      scopes(await s.incidents.list({ ...adminA, locationId: 'lA2' })),
+    ).toHaveLength(3);
+  });
+
+  it('watchdog health is platform-admin only', () => {
+    expect(
+      Reflect.getMetadata(
+        ROLES_KEY,
+        OpsAlertsController.prototype.watchdogHealth,
+      ),
+    ).toEqual(['SUPER_ADMIN']);
+    expect(
+      Reflect.getMetadata(
+        ROLES_KEY,
+        OpsAlertsController.prototype.verifyDestination,
+      ),
+    ).toEqual(['SUPER_ADMIN']);
+  });
+
   it('a platform admin sees everything, or one tenant on request', async () => {
     const s = await seeded();
     expect((await s.incidents.list(superAdmin)).alerts).toHaveLength(5);
@@ -464,7 +519,7 @@ describe('OpsIncidentService tenant isolation and roles', () => {
     expect(await s.incidents.unreadCount(adminB)).toMatchObject({ unread: 1 });
     await s.incidents.markRead(adminA, later(1));
     expect((await s.incidents.unreadCount(adminA)).unread).toBe(0);
-    expect((await s.incidents.unreadCount(managerA)).unread).toBe(3);
+    expect((await s.incidents.unreadCount(staffA1)).unread).toBe(1);
     await s.incidents.recover(
       incidentDedupeKey(cond({ tenantId: 'tA' })),
       later(5),
@@ -477,18 +532,26 @@ describe('OpsIncidentService tenant isolation and roles', () => {
 
   it('acknowledge and resolve are manager actions, audited, and resolve needs a note', async () => {
     const s = await seeded();
-    const mine = s.prisma.opsAlert.rows.find(
+    const mine = s.prisma.opsAlert.rows.find((a) => a.locationId === 'lA2')!;
+    const bound = { ...managerA, locationId: 'lA2' };
+    const tenantWide = s.prisma.opsAlert.rows.find(
       (a) => a.tenantId === 'tA' && !a.locationId,
     )!;
     await expect(
       s.incidents.acknowledge(staffA1, mine.id),
     ).rejects.toBeInstanceOf(ForbiddenException);
-    await s.incidents.acknowledge(managerA, mine.id, later(1));
+    await expect(s.incidents.acknowledge(managerA, mine.id)).rejects.toThrow(
+      'Location binding required',
+    );
+    await expect(s.incidents.acknowledge(bound, tenantWide.id)).rejects.toThrow(
+      'Alert not found',
+    );
+    await s.incidents.acknowledge(bound, mine.id, later(1));
     await expect(
-      s.incidents.resolve(managerA, mine.id, ' '),
+      s.incidents.resolve(bound, mine.id, ' '),
     ).rejects.toBeInstanceOf(BadRequestException);
     const done = await s.incidents.resolve(
-      managerA,
+      bound,
       mine.id,
       'Recipients configured',
       later(2),
@@ -680,6 +743,9 @@ describe('OpsAlertDestinationService', () => {
     const platform = await verifiedDest(s, superAdmin);
 
     await s.incidents.upsert(cond({ tenantId: 'tA', severity: 'WARN' }), NOW);
+    // Opening the incident only queues the posts; nothing has left the process yet.
+    expect(s.post).not.toHaveBeenCalled();
+    expect(await s.incidents.deliverDue(NOW)).toBe(2);
     const sent = s.prisma.opsAlertDelivery.rows.filter(
       (d) => d.destinationType === 'WEBHOOK',
     );
@@ -708,6 +774,7 @@ describe('OpsAlertDestinationService', () => {
       cond({ code: 'worker.heartbeat_stale', tenantId: null }),
       NOW,
     );
+    await s.incidents.deliverDue(NOW);
     expect(
       s.prisma.opsAlertDelivery.rows.filter((d) => d.destinationId === a.id),
     ).toEqual([]);
@@ -723,6 +790,7 @@ describe('OpsAlertDestinationService', () => {
       retryable: true,
     } as never);
     await s.incidents.upsert(cond(), NOW);
+    await s.incidents.deliverDue(NOW);
     const row = () =>
       s.prisma.opsAlertDelivery.rows.find(
         (d) => d.destinationType === 'WEBHOOK',
@@ -733,11 +801,11 @@ describe('OpsAlertDestinationService', () => {
       lastErrorClass: 'http_503',
       nextAttemptAt: later(1),
     });
-    expect(await s.incidents.retryDue(NOW)).toBe(0);
+    expect(await s.incidents.deliverDue(NOW)).toBe(0);
     let t = NOW;
     for (let i = 0; i < 6; i++) {
       t = new Date(t.getTime() + 2 * HOUR);
-      await s.incidents.retryDue(t);
+      await s.incidents.deliverDue(t);
     }
     expect(row()).toMatchObject({
       status: 'FAILED',
@@ -756,7 +824,8 @@ describe('OpsAlertDestinationService', () => {
       retryable: false,
     } as never);
     await s.incidents.upsert(cond(), NOW);
-    expect(await s.incidents.retryDue(later(600))).toBe(0);
+    await s.incidents.deliverDue(NOW);
+    expect(await s.incidents.deliverDue(later(600))).toBe(0);
 
     s.post.mockResolvedValueOnce({
       ok: false,
@@ -764,8 +833,9 @@ describe('OpsAlertDestinationService', () => {
       retryable: true,
     } as never);
     await s.incidents.upsert(cond({ tenantId: 'tA', subject: 'second' }), NOW);
+    await s.incidents.deliverDue(NOW);
     s.post.mockResolvedValue({ ok: true, status: 200 } as never);
-    expect(await s.incidents.retryDue(later(2))).toBe(1);
+    expect(await s.incidents.deliverDue(later(2))).toBe(1);
     expect(
       s.prisma.opsAlertDelivery.rows
         .filter((d) => d.destinationType === 'WEBHOOK')
@@ -776,11 +846,51 @@ describe('OpsAlertDestinationService', () => {
     ]);
   });
 
+  it('never posts while storing an incident, and bounds each sweep in rows and concurrency', async () => {
+    const s = setup();
+    await verifiedDest(s, adminA);
+    let inFlight = 0;
+    let peak = 0;
+    s.post.mockImplementation((async () => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 2));
+      inFlight--;
+      return { ok: true, status: 200 };
+    }) as never);
+    for (let i = 0; i < DELIVERY_SWEEP_LIMIT + 7; i++)
+      await s.incidents.upsert(cond({ subject: `s${i}` }), NOW);
+    expect(s.post).not.toHaveBeenCalled();
+    expect(await s.incidents.deliverDue(NOW)).toBe(DELIVERY_SWEEP_LIMIT);
+    expect(peak).toBeLessThanOrEqual(DELIVERY_SWEEP_CONCURRENCY);
+    expect(peak).toBeGreaterThan(1);
+    // The rest waits for the next sweep instead of stretching this one.
+    expect(await s.incidents.deliverDue(NOW)).toBe(7);
+  });
+
+  it('stops starting new posts once the sweep budget is spent', async () => {
+    const s = setup();
+    await verifiedDest(s, adminA);
+    for (let i = 0; i < 12; i++)
+      await s.incidents.upsert(cond({ subject: `s${i}` }), NOW);
+    s.post.mockImplementation((async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      return { ok: true, status: 200 };
+    }) as never);
+    expect(await s.incidents.deliverDue(NOW, 10)).toBe(
+      DELIVERY_SWEEP_CONCURRENCY,
+    );
+    expect(
+      s.prisma.opsAlertDelivery.rows.filter((d) => d.status === 'PENDING'),
+    ).toHaveLength(12 - DELIVERY_SWEEP_CONCURRENCY);
+  });
+
   it('a disabled destination receives nothing', async () => {
     const s = setup();
     const a = await verifiedDest(s, adminA);
     await s.destinations.update(adminA, a.id, { enabled: false });
     await s.incidents.upsert(cond(), NOW);
+    await s.incidents.deliverDue(NOW);
     expect(s.post).not.toHaveBeenCalled();
   });
 

@@ -1,4 +1,6 @@
+import { EventEmitter } from 'events';
 import {
+  createPinnedPost,
   isBlockedAddress,
   parseWebhookUrl,
   resolvePublicAddress,
@@ -133,5 +135,67 @@ describe('safe-webhook', () => {
         },
       ),
     ).toEqual({ ok: false, errorClass: 'network_error', retryable: true });
+  });
+
+  describe('wall-clock deadline', () => {
+    afterEach(() => {
+      jest.useRealTimers();
+      jest.restoreAllMocks();
+    });
+
+    function fakeRequest(onResponse: (res: EventEmitter) => void) {
+      const req = Object.assign(new EventEmitter(), {
+        destroy: jest.fn(),
+        end: jest.fn(),
+      });
+      const request = ((_opts: unknown, cb: (res: EventEmitter) => void) => {
+        const res = Object.assign(new EventEmitter(), { statusCode: 200 });
+        setImmediate(() => {
+          cb(res);
+          onResponse(res);
+        });
+        return req;
+      }) as never;
+      return { req, post: createPinnedPost(request) };
+    }
+
+    const input = {
+      url: new URL('https://hooks.example.com/a'),
+      address: { address: '93.184.216.34', family: 4 },
+      body: '{}',
+      headers: {},
+      timeoutMs: 8_000,
+      maxResponseBytes: 64 * 1024,
+    };
+
+    it('ends a slow-drip response that never goes idle and never finishes', async () => {
+      jest.useFakeTimers();
+      // One byte every 500 ms: the idle timeout never fires and the size cap is never reached.
+      const { req, post } = fakeRequest((res) => {
+        setInterval(() => res.emit('data', Buffer.from('x')), 500);
+      });
+      const pending = post(input);
+      await jest.advanceTimersByTimeAsync(7_900);
+      let settled = false;
+      void pending.then(() => (settled = true));
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      await jest.advanceTimersByTimeAsync(200);
+      expect(await pending).toEqual({
+        ok: false,
+        errorClass: 'timeout',
+        retryable: true,
+      });
+      expect(req.destroy).toHaveBeenCalled();
+    });
+
+    it('still reports a normal response and clears the deadline', async () => {
+      jest.useFakeTimers();
+      const { post } = fakeRequest((res) => res.emit('end'));
+      const pending = post(input);
+      await jest.advanceTimersByTimeAsync(10);
+      expect(await pending).toEqual({ ok: true, status: 200 });
+      expect(jest.getTimerCount()).toBe(0);
+    });
   });
 });
